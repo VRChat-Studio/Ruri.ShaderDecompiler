@@ -53,13 +53,20 @@ internal static class VariantKeywordPragmas
                 group.Keywords.Add(keyword);
         }
 
-        bool scopeStages = layout == ShaderLabKeywordLayout.CacheStageGroups && stages.Length == 2
-            && stages.All(slot => slot.Stage is "Vertex" or "Fragment");
+        bool scopeStages = layout == ShaderLabKeywordLayout.CacheStageGroups
+            && stages.Any(slot => slot.Stage == "Vertex") && stages.Any(slot => slot.Stage == "Fragment")
+            && stages.All(slot => slot.Stage is "Vertex" or "Fragment" or "Geometry");
         var restored = groups.Select(group =>
         {
             string suffix = string.Empty;
-            if (scopeStages && group.StageMask is 1 or 2)
-                suffix = "_" + stages[group.StageMask == 1 ? 0 : 1].Stage.ToLowerInvariant();
+            if (scopeStages)
+            {
+                for (int stageIndex = 0; stageIndex < stages.Length; stageIndex++)
+                {
+                    if (group.StageMask == (1 << stageIndex) && stages[stageIndex].Stage is "Vertex" or "Fragment")
+                        suffix = "_" + stages[stageIndex].Stage.ToLowerInvariant();
+                }
+            }
             return $"#pragma multi_compile{suffix} _ {string.Join(' ', group.Keywords)}";
         }).ToArray();
         if (restored.SequenceEqual(independent))
