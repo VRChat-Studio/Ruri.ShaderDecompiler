@@ -11,6 +11,9 @@ internal readonly record struct DxbcSignatureElement(
 
 internal static class DxbcSignature
 {
+    internal const uint RenderTargetArrayIndex = 4; // D3D_NAME_RENDER_TARGET_ARRAY_INDEX
+    internal const uint Unsigned32BitComponent = 1; // D3D_REGISTER_COMPONENT_UINT32
+
     public static IReadOnlyList<DxbcSignatureElement> Read(ReadOnlySpan<byte> binary, DxbcSignatureKind kind)
     {
         const uint input = 0x4e475349; // ISGN

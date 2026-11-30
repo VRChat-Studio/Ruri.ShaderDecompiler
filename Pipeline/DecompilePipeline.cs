@@ -55,6 +55,8 @@ internal sealed class DecompilePipeline
 
             stage = DecompileStage.InterstageSlotAssignment;
             spirv = InterstageSlotAssigner.Assign(spirv);
+            if (format == ShaderBinaryFormat.Dxbc && shaderModel == 50)
+                spirv = LegacyDx11LayerOutputLowering.Apply(spirv, binary, options.TessellationVertex);
             deepestModule = spirv;
             if (captureStages) result.SpirvAfterFrontend = spirv;
 

@@ -118,7 +118,7 @@ public static class LegacyDx11InterfaceLinker
                 return result;
             }
             if (slots.Any(slot => slot.Stage is "Hull" or "Domain"))
-                return LegacyDx11TessellationInterfaceLinker.Link(pass, resolveOriginalBinary);
+                return LegacyDx11TessellationInterfaceLinker.Link(pass, resolveOriginalBinary, keywordNames);
             if (slots.Any(slot => slot.Stage == "Geometry"))
             {
                 // A geometry pass has two distinct interface edges. Never treat

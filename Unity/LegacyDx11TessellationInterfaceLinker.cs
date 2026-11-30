@@ -1,6 +1,8 @@
 using System.Numerics;
 using System.Text.RegularExpressions;
 using Ruri.ShaderTools.Pipeline.Frontend;
+using Ruri.ShaderTools.Spirv.Interstage;
+using Ruri.ShaderTools.Unity.ShaderLab;
 
 namespace Ruri.ShaderTools;
 
@@ -10,86 +12,116 @@ internal static class LegacyDx11TessellationInterfaceLinker
         @"^\s*(?<prefix>(?:(?:linear|centroid|sample|noperspective|nointerpolation)\s+)*)(?<type>(?:float|int|uint)[1-4]?)\s+(?<name>\w+)\s*:\s*(?<semantic>[A-Za-z_]\w*)\s*;\s*$",
         RegexOptions.CultureInvariant);
 
+    private sealed record Contract(string Source, Dictionary<DxbcSignatureKind, IReadOnlyList<DxbcSignatureElement>> Signatures,
+        DxbcTessellation? Tessellation);
+
     internal static LegacyDx11InterfaceLinkResult Link(UnitySerializedPass pass,
-        Func<string, UnitySerializedSubProgram, byte[]?>? resolve)
+        Func<string, UnitySerializedSubProgram, byte[]?>? resolve, List<string>? keywordNames)
     {
         var result = new LegacyDx11InterfaceLinkResult();
         try
         {
             var stages = pass.EnumerateProgramSlots().Where(slot => slot.Program.SubPrograms.Count > 0)
-                .ToDictionary(slot => slot.Stage, slot => slot.Program.SubPrograms);
+                .ToDictionary(slot => slot.Stage, slot => slot.Program);
             if (resolve is null || !stages.ContainsKey("Vertex") || !stages.ContainsKey("Hull") || !stages.ContainsKey("Domain")
-                || stages.Keys.Any(stage => stage is not ("Vertex" or "Hull" or "Domain" or "Fragment")))
-                throw new InvalidDataException("Expected VS/HS/DS with optional PS and the original DXBC for each stage.");
+                || stages.Keys.Any(stage => stage is not ("Vertex" or "Hull" or "Domain" or "Geometry" or "Fragment")))
+                throw new InvalidDataException("Expected VS/HS/DS with optional GS and PS and the original DXBC for each stage.");
 
-            var layouts = new Dictionary<(string, DxbcSignatureKind), IReadOnlyList<DxbcSignatureElement>>();
-            var tessellation = new Dictionary<string, DxbcTessellation>();
-            var changes = new List<(UnitySerializedSubProgram Program, string Source)>();
-            foreach (var (stage, programs) in stages)
-            foreach (var program in programs)
+            var contracts = new Dictionary<UnitySerializedSubProgram, Contract>();
+            foreach (var (stage, slot) in stages)
+            foreach (var program in slot.SubPrograms)
             {
                 if (!program.Success || program.SourceLanguage != "hlsl" || string.IsNullOrWhiteSpace(program.SourceCode))
                     throw new InvalidDataException($"Missing recovered HLSL for {stage} blob {program.BlobIndex}.");
                 byte[] binary = resolve(stage, program) ?? throw new InvalidDataException($"Missing {stage} DXBC blob {program.BlobIndex}.");
+                DxbcTessellation? tessellation = null;
                 if (stage is "Hull" or "Domain")
                 {
                     var declaration = DxbcTessellation.Read(binary);
-                    if (declaration.Stage != (stage == "Hull" ? PipelineStage.TessControl : PipelineStage.TessEvaluation)
-                        || (tessellation.TryGetValue(stage, out var other) && declaration != other))
-                        throw new InvalidDataException($"Inconsistent {stage} tessellator declarations.");
-                    tessellation[stage] = declaration;
+                    if (declaration.Stage != (stage == "Hull" ? PipelineStage.TessControl : PipelineStage.TessEvaluation))
+                        throw new InvalidDataException($"Wrong DXBC stage for {stage} blob {program.BlobIndex}.");
+                    tessellation = declaration;
                 }
+                var layouts = new Dictionary<DxbcSignatureKind, IReadOnlyList<DxbcSignatureElement>>();
+                string source = program.SourceCode;
                 foreach (var kind in Kinds(stage))
                 {
                     var signature = DxbcSignature.Read(binary, kind);
                     if (signature.Count == 0 && (stage, kind) != ("Fragment", DxbcSignatureKind.Input))
                         throw new InvalidDataException($"Missing {stage} {kind} signature.");
-                    var key = (stage, kind);
-                    if (layouts.TryGetValue(key, out var previous) &&
-                        !previous.Select(Abi).SequenceEqual(signature.Select(Abi)))
-                        throw new InvalidDataException($"Variant-dependent {stage} {kind} signature needs per-family linkage.");
-                    layouts[key] = signature;
-                    if (stage is "Vertex" or "Fragment")
-                        changes.Add((program, RestoreEndpoint(program.SourceCode, signature, stage == "Vertex")));
+                    layouts[kind] = signature;
+                    if (stage is "Vertex" or "Geometry" or "Fragment")
+                        source = RestoreEndpoint(source, signature, kind == DxbcSignatureKind.Output);
                 }
+                contracts.Add(program, new(source, layouts, tessellation));
             }
 
-            if (tessellation["Hull"].Domain != tessellation["Domain"].Domain
-                || tessellation["Hull"].OutputControlPoints != tessellation["Domain"].InputControlPoints)
-                throw new InvalidDataException("HS and DS disagree about the patch domain or control point count.");
-            Edge("Vertex", "Hull");
-            Edge("Hull", "Domain");
-            Edge("Hull", "Domain", patch: true);
-            if (stages.ContainsKey("Fragment")) Edge("Domain", "Fragment");
-            foreach (var (program, source) in changes)
+            if (stages.Values.All(slot => slot.SubPrograms.All(program => SameAbi(contracts[slot.SubPrograms[0]], contracts[program]))))
+                ValidateChain(stages.ToDictionary(pair => pair.Key, pair => contracts[pair.Value.SubPrograms[0]]));
+            else
             {
-                if (program.SourceCode != source) result.ChangedPrograms++;
-                program.SourceCode = source;
+                var routes = stages.ToDictionary(pair => pair.Key, pair => LegacyDx11VariantRouting.BuildStage(pair.Value.SubPrograms));
+                var baseline = routes["Vertex"];
+                var keys = baseline.Groups.Select(group => group.Key).ToHashSet(StringComparer.Ordinal);
+                var names = LegacyDx11VariantRouting.EffectiveKeywordNames(keywordNames ?? [], pass);
+                if (routes.Values.Any(route => route.Groups.Any(group => group.Count() != 1) ||
+                        route.Groups[route.DefaultIndex].Key != baseline.Groups[baseline.DefaultIndex].Key ||
+                        !keys.SetEquals(route.Groups.Select(group => group.Key))) ||
+                    stages.Values.Any(slot => !LegacyDx11VariantRouting.CanCatalogStage(slot, names)))
+                    throw new InvalidDataException("Variant-dependent tessellation interfaces have no proven common keyword routing.");
+                var families = routes.ToDictionary(pair => pair.Key,
+                    pair => pair.Value.Groups.ToDictionary(group => group.Key, group => contracts[group.Single()], StringComparer.Ordinal));
+                foreach (string key in keys)
+                    ValidateChain(families.ToDictionary(pair => pair.Key, pair => pair.Value[key]));
+                result.VariantFamilies = keys.Count;
+            }
+            foreach (var (program, contract) in contracts)
+            {
+                if (program.SourceCode != contract.Source) result.ChangedPrograms++;
+                program.SourceCode = contract.Source;
             }
             result.Success = true;
             result.Status = "TESSELLATION_SOURCE_LINKED_NOT_COMPILED";
-
-            void Edge(string from, string to, bool patch = false)
-            {
-                var outputs = layouts[(from, patch ? DxbcSignatureKind.PatchConstant : DxbcSignatureKind.Output)];
-                var inputs = layouts[(to, patch ? DxbcSignatureKind.PatchConstant : DxbcSignatureKind.Input)];
-                foreach (var input in inputs)
-                {
-                    if (to == "Fragment" && IsRasterizerInput(input)) continue;
-                    if (!outputs.Any(output => output.SemanticName.Equals(input.SemanticName, StringComparison.OrdinalIgnoreCase)
-                        && output.SemanticIndex == input.SemanticIndex && output.Register == input.Register
-                        && output.ComponentType == input.ComponentType && output.SystemValue == input.SystemValue
-                        && output.Stream == input.Stream && output.MinPrecision == input.MinPrecision
-                        && (output.Mask & input.Mask) == input.Mask))
-                        throw new InvalidDataException($"Incompatible {from}/{to} {(patch ? "patch" : "stage")} signature at {Semantic(input)}.");
-                }
-            }
         }
         catch (InvalidDataException error)
         {
             result.Diagnostic = "UNSUPPORTED_TESSELLATION_INTERFACE: " + error.Message;
         }
         return result;
+    }
+
+    private static bool SameAbi(Contract a, Contract b)
+        => a.Tessellation == b.Tessellation &&
+            a.Signatures.All(pair => pair.Value.Select(Abi).SequenceEqual(b.Signatures[pair.Key].Select(Abi)));
+
+    private static void ValidateChain(Dictionary<string, Contract> chain)
+    {
+        var hull = chain["Hull"].Tessellation!.Value;
+        var domain = chain["Domain"].Tessellation!.Value;
+        if (hull.Domain != domain.Domain || hull.OutputControlPoints != domain.InputControlPoints)
+            throw new InvalidDataException("HS and DS disagree about the patch domain or control point count.");
+        Edge("Vertex", "Hull");
+        Edge("Hull", "Domain");
+        Edge("Hull", "Domain", patch: true);
+        bool geometry = chain.ContainsKey("Geometry");
+        if (geometry) Edge("Domain", "Geometry");
+        if (chain.ContainsKey("Fragment")) Edge(geometry ? "Geometry" : "Domain", "Fragment");
+
+        void Edge(string from, string to, bool patch = false)
+        {
+            var outputs = chain[from].Signatures[patch ? DxbcSignatureKind.PatchConstant : DxbcSignatureKind.Output];
+            var inputs = chain[to].Signatures[patch ? DxbcSignatureKind.PatchConstant : DxbcSignatureKind.Input];
+            foreach (var input in inputs)
+            {
+                if (to == "Fragment" && IsRasterizerInput(input)) continue;
+                if (!outputs.Any(output => output.SemanticName.Equals(input.SemanticName, StringComparison.OrdinalIgnoreCase)
+                    && output.SemanticIndex == input.SemanticIndex && output.Register == input.Register
+                    && output.ComponentType == input.ComponentType && output.SystemValue == input.SystemValue
+                    && output.Stream == input.Stream && output.MinPrecision == input.MinPrecision
+                    && (output.Mask & input.Mask) == input.Mask))
+                    throw new InvalidDataException($"Incompatible {from}/{to} {(patch ? "patch" : "stage")} signature at {Semantic(input)}.");
+            }
+        }
     }
 
     private static IEnumerable<DxbcSignatureKind> Kinds(string stage)
@@ -119,11 +151,14 @@ internal static class LegacyDx11TessellationInterfaceLinker
         {
             string semantic = Semantic(element);
             string type = ScalarType(element);
-            int component = BitOperations.TrailingZeroCount((uint)element.Mask);
-            // InterstageSlotAssigner encodes each user varying as register * 4 + first lane.
-            string generated = element.SystemValue == 0 ? $"TEXCOORD{(ulong)element.Register * 4 + (uint)component}" : semantic;
+            uint component = (uint)BitOperations.TrailingZeroCount((uint)element.Mask);
+            string location = $"TEXCOORD{InterstageSlotAssigner.ScalarLocation(element.Register, component)}";
+            string generated = element.SystemValue == 0 ? location : semantic;
             if (!fields.Remove(generated, out var match) && element.SystemValue != 0 && element.SemanticIndex == 0)
-                fields.Remove(semantic + "0", out match);
+            {
+                if (!fields.Remove(semantic + "0", out match) && element.SystemValue == DxbcSignature.RenderTargetArrayIndex)
+                    fields.Remove(location, out match);
+            }
             if (match is not null)
             {
                 if (match.Groups["type"].Value != type) throw new InvalidDataException($"Width/type mismatch at {semantic}.");

@@ -81,6 +81,9 @@ public sealed class DecompileOptions
     /// <summary>Target shader model for the source backend.</summary>
     public uint ShaderModel { get; init; } = 51;
 
+    /// <summary>The host has identified a vertex program feeding a hull shader.</summary>
+    public bool TessellationVertex { get; init; }
+
     /// <summary>
     /// The semantic of each vertex input location, as the engine that built the program
     /// states it. A SPIR-V module keeps only locations; which mesh channel feeds each one is

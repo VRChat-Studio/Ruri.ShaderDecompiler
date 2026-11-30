@@ -22,10 +22,13 @@ namespace Ruri.ShaderTools.Spirv.Interstage;
 /// </summary>
 internal static class InterstageSlotAssigner
 {
-    private const uint ComponentsPerRegister = 4;
+    internal const uint ComponentsPerRegister = 4;
 
     private const uint VertexExecutionModel = 0;
     private const uint FragmentExecutionModel = 4;
+
+    internal static ulong ScalarLocation(uint register, uint component)
+        => (ulong)register * ComponentsPerRegister + component;
 
     public static byte[] Assign(byte[] spirv)
     {
@@ -74,7 +77,7 @@ internal static class InterstageSlotAssigner
         foreach (SpirvInstruction location in locationDecorations)
         {
             uint component = componentById.TryGetValue(location[1], out uint value) ? value : 0;
-            location[3] = (location[3] * ComponentsPerRegister) + component;
+            location[3] = (uint)ScalarLocation(location[3], component);
         }
 
         foreach (SpirvInstruction component in componentDecorations)

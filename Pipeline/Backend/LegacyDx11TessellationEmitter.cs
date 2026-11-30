@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Numerics;
 using System.Text;
 using Ruri.ShaderTools.Pipeline.Frontend;
+using Ruri.ShaderTools.Spirv.Interstage;
 using Silk.NET.SPIRV;
 using Variable = Ruri.ShaderTools.Pipeline.Backend.LegacyDx11TessellationModule.Variable;
 using static Ruri.ShaderTools.Pipeline.Backend.LegacyDx11TessellationModule;
@@ -202,11 +203,13 @@ internal static class LegacyDx11TessellationEmitter
             if (((1 << width) - 1) << lane != signature.Mask)
                 throw Unsupported("nonconsecutive lanes in a DXBC tessellation signature");
 
-            uint location = checked((signature.Register + (uint)locationOffset) * 4 + (uint)lane);
+            uint location = checked((uint)InterstageSlotAssigner.ScalarLocation(signature.Register + (uint)locationOffset, (uint)lane));
             string rawName = signature.SemanticName + (signature.SemanticIndex != 0 ? "_" + signature.SemanticIndex.ToString(CultureInfo.InvariantCulture) : "");
             Variable? variable = variables.SingleOrDefault(v => v.Input == input && v.Patch == isPatch &&
                 (v.BuiltIn.HasValue || string.Equals(v.OriginalName, rawName, StringComparison.OrdinalIgnoreCase)) &&
                 (v.Location == location || (signature.SystemValue == Position && v.BuiltIn == BuiltIn.Position)));
+            if (variable is null && !input && signature.SystemValue == DxbcSignature.RenderTargetArrayIndex)
+                variable = variables.SingleOrDefault(v => !v.Input && v.Patch == isPatch && v.BuiltIn == BuiltIn.Layer);
             if (variable is not null && (variable.Type != scalar || variable.Width > width || (!input && variable.Width != width) || !used.Add(variable.Id)))
                 throw Unsupported($"DXBC and SPIR-V types disagree for {signature.SemanticName}{signature.SemanticIndex}");
             if (variable is null && (!input || (signature.UsedMask & signature.Mask) != 0))
