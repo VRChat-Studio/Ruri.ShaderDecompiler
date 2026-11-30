@@ -33,6 +33,13 @@ internal static class ShaderLabDeclarations
         if ((flags & 0x10u) != 0) builder.Append("[HDR] ");
         if ((flags & 0x20u) != 0) builder.Append("[Gamma] ");
 
+        var (typeName, defaultValue) = PropertyValue(property);
+        builder.Append($"{property.Name} (\"{property.Description}\", {typeName}) = {defaultValue}");
+        return builder.ToString();
+    }
+
+    internal static (string Type, string DefaultValue) PropertyValue(UnitySerializedProperty property)
+    {
         string typeName = property.Type switch
         {
             0 => "Color",
@@ -53,8 +60,7 @@ internal static class ShaderLabDeclarations
             _ => RenderStateFormatter.Float(property.DefValue[0]),
         };
 
-        builder.Append($"{property.Name} (\"{property.Description}\", {typeName}) = {defaultValue}");
-        return builder.ToString();
+        return (typeName, defaultValue);
     }
 
     private static string TextureDimensionName(int dimension) => dimension switch

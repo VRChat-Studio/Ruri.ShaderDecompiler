@@ -105,7 +105,7 @@ public static class ShaderLabWriter
         writer.Line("Properties {");
         writer.Indent();
 
-        foreach (UnitySerializedProperty property in properties.Props)
+        foreach (UnitySerializedProperty property in UniqueProperties(properties.Props))
         {
             string declaration = ShaderLabDeclarations.BuildProperty(property);
             if (!string.IsNullOrWhiteSpace(declaration))
@@ -116,6 +116,32 @@ public static class ShaderLabWriter
 
         writer.Unindent();
         writer.Line("}");
+    }
+
+    private static List<UnitySerializedProperty> UniqueProperties(List<UnitySerializedProperty> properties)
+    {
+        var indices = new Dictionary<string, int>(StringComparer.Ordinal);
+        var unique = new List<UnitySerializedProperty>(properties.Count);
+        foreach (var property in properties)
+        {
+            if (indices.TryAdd(property.Name, unique.Count))
+            {
+                unique.Add(property);
+                continue;
+            }
+
+            int index = indices[property.Name];
+            var previous = unique[index];
+            if (previous.Type != property.Type || previous.Flags != property.Flags ||
+                ShaderLabDeclarations.PropertyValue(previous) != ShaderLabDeclarations.PropertyValue(property) ||
+                (previous.Attributes.Count > 0 && property.Attributes.Count > 0 &&
+                    !previous.Attributes.SequenceEqual(property.Attributes, StringComparer.Ordinal)))
+                throw new InvalidDataException($"Conflicting duplicate ShaderLab property '{property.Name}'.");
+
+            if (previous.Attributes.Count == 0 && property.Attributes.Count > 0)
+                unique[index] = property;
+        }
+        return unique;
     }
 
     private static void WriteSubShader(
