@@ -114,14 +114,13 @@ public sealed class ShaderDecompiler : IDisposable
     }
 
     /// <summary>
-    /// Decompile a sequence of shaders, handing each result over the moment it exists and
-    /// keeping none of them.
+    /// Decompile a sequence of shaders, handing over a distinct result for each request.
     ///
     /// The sequence is read in order on the calling thread, only as fast as the workers drain
-    /// it, so it may prepare each request as it is read. Nothing here holds a result once it is
-    /// handed over, so a batch of any size runs in the memory of the work in flight plus
-    /// whatever the caller keeps -- where the array overload necessarily keeps every result
-    /// until the last one is in.
+    /// it, so it may prepare each request as it is read. Both batch overloads share successful
+    /// source text for equivalent requests within the last 32 inputs, subject to size limits.
+    /// Requests with binders, intermediate snapshots or debug dumps run independently.
+    /// Keep each input stable until its callback. The batch retains no caller-owned result.
     /// </summary>
     /// <param name="requests">Read once, in order, on the calling thread.</param>
     /// <param name="onResult">

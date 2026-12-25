@@ -20,6 +20,20 @@
 
 ---
 
+## 批量反编译与回归
+
+`DecompileEach` 和批量 `Decompile` 在同一次调用内回看最近 32 条输入。二进制、格式、Shader Model、细分顶点标志、顶点输入和有序符号数据须一致。符号表中仅忽略诊断标签 `DebugName`。每条请求都有独立结果，保留自己的符号表和 Unity 元数据。请在对应回调前保持输入不变。
+
+单条二进制与选项快照合计最多 256 KiB，源码最多 512 KiB（UTF-16）。超限、带 binder、保留中间产物或指定调试转储目录的请求独立执行。失败会逐条反编译以保留诊断。
+
+在本目录运行 `python -B -m unittest discover -s Tests -v` 可执行合成回归，需要 Python 3 和 .NET 10 SDK 或更新版本。已有五份本地采集时，可运行以下对照测试。
+
+```powershell
+dotnet run -c Release --project Tests -- --compare ../../output/unity-implementation
+```
+
+A 关闭复用，B 开启复用。每个目录独立成批，按原始顺序逐索引核对结果。预热后原始集跑 `ABBAABBA`，全唯一集跑 `ABBA`。耗时与托管分配均覆盖批处理和回调，排除读取文件、反序列化与结果校验。
+
 ## ✅ 待办事项（Roadmap）
 
 * [ ] 将 SPIRV-Cross 反编译的狗屎hlsl代码重新编译到DXBC 让编译器优化指令数量 然后重新反编译回更可读的hlsl

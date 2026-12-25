@@ -3,6 +3,8 @@ using System.Runtime.ExceptionServices;
 
 namespace Ruri.ShaderTools.Pipeline.Batching;
 
+internal readonly record struct BatchRequest(int Index, byte[] Binary, DecompileOptions Options, SharedDecompile? Shared);
+
 /// <summary>
 /// Runs many decompiles across a worker pool.
 ///
@@ -18,41 +20,46 @@ namespace Ruri.ShaderTools.Pipeline.Batching;
 ///
 /// The queue is fed from the caller's sequence while the workers drain it, and never holds
 /// more than a couple of requests per worker, so a sequence that prepares each request as it
-/// is read runs ahead of the workers by exactly that much. Each result goes to the caller the
-/// moment it exists and is kept nowhere here: what a batch occupies is the work in flight and
-/// whatever the caller chooses to keep, never the batch.
+/// is read runs ahead of the workers by exactly that much. Equivalent requests keep their
+/// own queue positions and callbacks, sharing only a bounded window of successful sources.
 /// </summary>
 internal static class ShaderDecompileBatch
 {
     /// <summary>How many requests wait in the queue per worker, so none of them starves while the sequence prepares the next.</summary>
     private const int QueuedPerWorker = 2;
 
-    public static void Run(
+    /// <returns>The number of actual pipeline calls, excluding reused results.</returns>
+    public static int Run(
         IEnumerable<(byte[] Binary, DecompileOptions Options)> requests,
         Action<int, DecompileResult> onResult,
         int maxConcurrency,
         int cpuUsageCapPercent,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool reuse = true)
     {
         cancellationToken.ThrowIfCancellationRequested();
         // Decompiling is compute from end to end; a worker per core is the whole machine, and two
         // per core only made them take turns.
         int workerCount = maxConcurrency > 0 ? maxConcurrency : Math.Max(1, Environment.ProcessorCount);
 
-        using var queue = new BlockingCollection<(int Index, byte[] Binary, DecompileOptions Options)>(workerCount * QueuedPerWorker);
+        // A deferred duplicate leaves the queue but still consumes its place in the
+        // original bound (queued + running) until the worker has delivered it.
+        using var outstanding = reuse ? new SemaphoreSlim(workerCount * (QueuedPerWorker + 1)) : null;
+        using var queue = new BlockingCollection<BatchRequest>(workerCount * QueuedPerWorker);
         using var gate = new CpuAdmissionGate(workerCount, cpuUsageCapPercent, cancellationToken);
         using var halt = CancellationTokenSource.CreateLinkedTokenSource(gate.MonitorToken);
 
-        var workers = new Task[workerCount];
+        var workers = new Task<int>[workerCount];
         for (int i = 0; i < workerCount; i++)
         {
-            workers[i] = Task.Run(() => Work(queue, gate, onResult, halt), CancellationToken.None);
+            workers[i] = Task.Run(() => Work(queue, outstanding, gate, onResult, halt), CancellationToken.None);
         }
 
-        ExceptionDispatchInfo? feedFailure = Feed(requests, queue, halt);
-        Task.WhenAll(workers).GetAwaiter().GetResult();
+        ExceptionDispatchInfo? feedFailure = Feed(requests, queue, outstanding, halt, reuse ? new RecentDecompiles() : null);
+        int[] executions = Task.WhenAll(workers).GetAwaiter().GetResult();
         feedFailure?.Throw();
         cancellationToken.ThrowIfCancellationRequested();
+        return executions.Sum();
     }
 
     /// <summary>
@@ -62,15 +69,19 @@ internal static class ShaderDecompileBatch
     /// </summary>
     private static ExceptionDispatchInfo? Feed(
         IEnumerable<(byte[] Binary, DecompileOptions Options)> requests,
-        BlockingCollection<(int Index, byte[] Binary, DecompileOptions Options)> queue,
-        CancellationTokenSource halt)
+        BlockingCollection<BatchRequest> queue,
+        SemaphoreSlim? outstanding,
+        CancellationTokenSource halt,
+        RecentDecompiles? recent)
     {
         try
         {
             int index = 0;
             foreach ((byte[] binary, DecompileOptions options) in requests)
             {
-                queue.Add((index++, binary, options), halt.Token);
+                outstanding?.Wait(halt.Token);
+                var shared = recent?.Register(index, binary, options);
+                queue.Add(new BatchRequest(index++, binary, options, shared), halt.Token);
             }
             return null;
         }
@@ -89,32 +100,57 @@ internal static class ShaderDecompileBatch
         }
     }
 
-    private static void Work(
-        BlockingCollection<(int Index, byte[] Binary, DecompileOptions Options)> queue,
+    private static int Work(
+        BlockingCollection<BatchRequest> queue,
+        SemaphoreSlim? outstanding,
         CpuAdmissionGate gate,
         Action<int, DecompileResult> onResult,
         CancellationTokenSource halt)
     {
+        int executions = 0;
         try
         {
             using var decompiler = new ShaderDecompiler();
-            foreach ((int index, byte[] binary, DecompileOptions options) in queue.GetConsumingEnumerable(halt.Token))
+            foreach (var request in queue.GetConsumingEnumerable(halt.Token))
             {
-                if (!gate.Acquire(halt.Token))
-                {
-                    return;
-                }
+                BatchSource? source = null;
+                if (request.Shared?.TryDefer(request, out source) == true) continue;
 
-                DecompileResult result;
+                var result = source?.For(request.Options) ?? Execute(request);
+                List<BatchRequest>? waiting = null;
+                if (source is null && request.Shared is not null)
+                {
+                    source = BatchSource.Capture(result);
+                    waiting = request.Shared.Complete(source);
+                }
+                Deliver(request, result);
+                if (waiting is null) continue;
+                foreach (var duplicate in waiting)
+                {
+                    // A failure or an oversized source requires an independent run.
+                    Deliver(duplicate, source?.For(duplicate.Options) ?? Execute(duplicate));
+                }
+            }
+
+            void Deliver(BatchRequest request, DecompileResult result)
+            {
+                halt.Token.ThrowIfCancellationRequested();
+                onResult(request.Index, result);
+                outstanding?.Release();
+            }
+
+            DecompileResult Execute(BatchRequest request)
+            {
+                if (!gate.Acquire(halt.Token)) throw new OperationCanceledException(halt.Token);
                 try
                 {
-                    result = decompiler.Decompile(binary, options);
+                    executions++;
+                    return decompiler.Decompile(request.Binary, request.Options);
                 }
                 catch (Exception exception) when (exception is not OutOfMemoryException)
                 {
-                    // A worker must never take the batch down with it — one broken
-                    // shader out of thousands is a result, not a crash.
-                    result = new DecompileResult
+                    // A broken shader is a result, not a batch failure.
+                    return new DecompileResult
                     {
                         Success = false,
                         ErrorMessage = $"Worker exception: {exception}",
@@ -125,8 +161,6 @@ internal static class ShaderDecompileBatch
                 {
                     gate.Release();
                 }
-
-                if (!halt.IsCancellationRequested) onResult(index, result);
             }
         }
         catch (OperationCanceledException) when (halt.IsCancellationRequested)
@@ -137,5 +171,6 @@ internal static class ShaderDecompileBatch
             halt.Cancel();
             throw;
         }
+        return executions;
     }
 }
