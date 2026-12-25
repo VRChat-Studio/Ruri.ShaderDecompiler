@@ -1,4 +1,6 @@
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Unicode;
 
 namespace Ruri.ShaderTools.Spirv;
 
@@ -14,6 +16,25 @@ internal static class SpirvLiteral
     // Entry-point names, resource names and member names are identifiers; 256
     // bytes covers every real one. Longer strings fall back to the heap.
     private const int StackBudget = 256;
+
+    // Unlike a trailing debug string, the name also determines where the
+    // interface IDs begin. Never accept a partial name as an entry selector.
+    public static ReadOnlySpan<byte> EntryPointName(ReadOnlySpan<uint> entry, out int interfaceStart)
+    {
+        if (entry.Length < 4)
+            throw new InvalidDataException("OpEntryPoint is missing its name.");
+
+        var bytes = MemoryMarshal.AsBytes(entry[3..]);
+        int end = bytes.IndexOf((byte)0);
+        if (end < 0)
+            throw new InvalidDataException("OpEntryPoint name is missing its NUL terminator.");
+        int nameWords = end / sizeof(uint) + 1;
+        if (bytes[end..(nameWords * sizeof(uint))].ContainsAnyExcept((byte)0) || !Utf8.IsValid(bytes[..end]))
+            throw new InvalidDataException("Invalid OpEntryPoint name or padding.");
+
+        interfaceStart = 3 + nameWords;
+        return bytes[..end];
+    }
 
     /// Decode the NUL-terminated literal starting at <paramref name="start"/>.
     public static string ReadString(ReadOnlySpan<uint> words, int start)

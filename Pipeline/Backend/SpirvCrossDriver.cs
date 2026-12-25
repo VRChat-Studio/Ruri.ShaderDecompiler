@@ -1,6 +1,8 @@
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using Ruri.ShaderTools.Pipeline.Naming;
+using Ruri.ShaderTools.Spirv;
 using Silk.NET.SPIRV;
 using Silk.NET.SPIRV.Cross;
 using CrossBackend = Silk.NET.SPIRV.Cross.Backend;
@@ -102,9 +104,10 @@ internal sealed unsafe class SpirvCrossDriver
                 return Fail(context);
             }
 
-            if (!string.IsNullOrEmpty(plan.EntryPoint.Name))
+            if (plan.EntryPoint.Name is { } name &&
+                Api.CompilerSetEntryPoint(compiler, name, (ExecutionModel)plan.EntryPoint.ExecutionModel) != Result.Success)
             {
-                Api.CompilerSetEntryPoint(compiler, plan.EntryPoint.Name, (ExecutionModel)plan.EntryPoint.ExecutionModel);
+                return Fail(context);
             }
 
             byte* source;
@@ -117,6 +120,13 @@ internal sealed unsafe class SpirvCrossDriver
 
             if (hlsl)
             {
+                // The bundled backend adds an extra "At" to this HLSL intrinsic.
+                // Restrict the workaround to calls backed by the GLSL instruction.
+                if (plan.EntryPoint.Stage == PipelineStage.Fragment &&
+                    text.Contains("EvaluateAttributeAtCentroid(", StringComparison.Ordinal) &&
+                    GlslStd450.Uses(spirv, GlslStd450.InterpolateAtCentroid))
+                    text = Regex.Replace(text, @"\bEvaluateAttributeAtCentroid\(", "EvaluateAttributeCentroid(");
+
                 string? unlanded = RestoreAuthoredMembers(compiler, ref text, plan.FlattenedBlocks);
                 if (unlanded is not null)
                 {

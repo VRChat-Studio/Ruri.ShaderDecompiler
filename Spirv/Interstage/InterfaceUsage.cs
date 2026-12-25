@@ -19,9 +19,12 @@ internal sealed class InterfaceUsage
 
     public InterfaceUsage(SpirvModule module, Dictionary<uint, uint> storageById)
     {
+        var glsl = new GlslStd450();
         Function? function = null;
         foreach (var instruction in module.Instructions)
         {
+            var words = instruction.Words;
+            if (instruction.OpCode == OpExtInstImport) glsl.Import(words);
             if (instruction.OpCode == OpFunction)
             {
                 function = _functions[instruction[2]] = new Function();
@@ -30,7 +33,6 @@ internal sealed class InterfaceUsage
             if (instruction.OpCode == OpFunctionEnd) function = null;
             if (function is null) continue;
 
-            var words = instruction.Words;
             if (instruction.OpCode == OpFunctionCall && words.Length >= 4)
                 function.Calls.Add(words[3]);
 
@@ -44,6 +46,13 @@ internal sealed class InterfaceUsage
                     OpInBoundsPtrAccessChain or OpCopyObject or OpBitcast when words.Length >= 4 => words[3..4],
                 OpFunctionCall or OpSelect when words.Length >= 4 => words[4..],
                 OpPhi when words.Length >= 3 => words[3..],
+                OpExtInst when words.Length >= 6 => glsl.Instruction(words) switch
+                {
+                    GlslStd450.Modf or GlslStd450.Frexp when words.Length >= 7 => words[6..7],
+                    GlslStd450.InterpolateAtCentroid or GlslStd450.InterpolateAtSample or
+                        GlslStd450.InterpolateAtOffset => words[5..6],
+                    _ => [],
+                },
                 _ => [],
             };
             foreach (uint id in pointers)

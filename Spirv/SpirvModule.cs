@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace Ruri.ShaderTools.Spirv;
 
@@ -128,9 +129,9 @@ public sealed class SpirvModule
         while (reader.MoveNext())
         {
             var entry = reader.Current;
-            if (reader.OpCode != SpvOpCode.OpEntryPoint || entry.Length < 3) continue;
+            if (reader.OpCode != SpvOpCode.OpEntryPoint) continue;
 
-            string candidate = SpirvLiteral.ReadString(entry, 3);
+            string candidate = Encoding.UTF8.GetString(SpirvLiteral.EntryPointName(entry, out _));
             if (first.IsEmpty)
             {
                 first = entry;

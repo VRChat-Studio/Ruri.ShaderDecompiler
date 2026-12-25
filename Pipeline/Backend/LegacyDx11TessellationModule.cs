@@ -1,4 +1,4 @@
-using System.Runtime.InteropServices;
+using System.Text;
 using Ruri.ShaderTools.Pipeline.Frontend;
 using Ruri.ShaderTools.Spirv;
 using Silk.NET.SPIRV;
@@ -100,10 +100,7 @@ internal sealed class LegacyDx11TessellationModule
             }
         }
 
-        string carrierName = SpirvLiteral.ReadString(entry.Words, 3);
-        int nameBytes = MemoryMarshal.AsBytes((ReadOnlySpan<uint>)entry.Words[3..]).IndexOf((byte)0);
-        if (nameBytes < 0) throw Unsupported("malformed SPIR-V entry name");
-        int interfaceStart = 3 + (nameBytes / sizeof(uint)) + 1;
+        string carrierName = Encoding.UTF8.GetString(SpirvLiteral.EntryPointName(entry.Words, out int interfaceStart));
         uint[] interfaceIds = entry.Words[interfaceStart..].ToArray();
         if (module.Header[1] < 0x10400)
             interfaceIds = interfaceIds.Where(id => !byId.ContainsKey(id)).ToArray();

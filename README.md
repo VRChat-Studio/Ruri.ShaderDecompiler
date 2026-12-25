@@ -26,7 +26,9 @@
 
 单条二进制与选项快照合计最多 256 KiB，源码最多 512 KiB（UTF-16）。超限、带 binder、保留中间产物或指定调试转储目录的请求独立执行。失败会逐条反编译以保留诊断。
 
-在本目录运行 `python -B -m unittest discover -s Tests -v` 可执行合成回归，需要 Python 3 和 .NET 10 SDK 或更新版本。已有五份本地采集时，可运行以下对照测试。
+在本目录运行 `python -B -m unittest discover -s Tests -v` 可执行合成回归，需要 Python 3 和 .NET 10 SDK 或更新版本。多入口测试会检查三份快照的接口和槽位。若 `PATH` 中有 `spirv-val`、`fxc` 或 `dxc`，测试还会分别调用可用的工具验证完整模块或按输出阶段重编译 HLSL。
+
+已有五份本地采集时，可运行以下对照测试。
 
 ```powershell
 dotnet run -c Release --project Tests -- --compare ../../output/unity-implementation

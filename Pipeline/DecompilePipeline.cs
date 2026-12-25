@@ -78,15 +78,15 @@ internal sealed class DecompilePipeline
             List<BoundMemberName> bound = Bind(options, structured, symbols);
             if (deferred is not null)
             {
-                // A binder can change the entry point. Finalize only the IDs whose
-                // role depends on that choice, including in the captured snapshots.
+                // A binder can change the entry point. Apply the same slot plan
+                // to both snapshots once the final interface is known.
                 stage = DecompileStage.InterstageSlotAssignment;
-                var sharedIds = InterstageSlotAssigner.SelectSharedVariables(structured, symbols.EntryPoint, deferred);
-                structured = InterstageSlotAssigner.Rewrite(structured, sharedIds);
+                var interstage = deferred.Select(structured, symbols.EntryPoint);
+                structured = InterstageSlotAssigner.Rewrite(structured, interstage);
                 deepestModule = structured;
                 if (captureStages)
                 {
-                    result.SpirvAfterFrontend = InterstageSlotAssigner.Rewrite(spirv, sharedIds);
+                    result.SpirvAfterFrontend = InterstageSlotAssigner.Rewrite(spirv, interstage);
                     result.SpirvAfterStructuring = structured;
                 }
             }

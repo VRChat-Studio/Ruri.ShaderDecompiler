@@ -1,5 +1,4 @@
 using System.Numerics;
-using System.Runtime.InteropServices;
 using Ruri.ShaderTools.Pipeline.Frontend;
 using Ruri.ShaderTools.Spirv;
 using Ruri.ShaderTools.Spirv.Interstage;
@@ -41,9 +40,7 @@ internal static class LegacyDx11LayerOutputLowering
                 (!tessellationVertex || (ExecutionModel)entries[0][1] != ExecutionModel.Vertex)))
             return spirv;
         var entry = entries[0];
-        int terminator = MemoryMarshal.AsBytes((ReadOnlySpan<uint>)entry.Words[3..]).IndexOf((byte)0);
-        if (terminator < 0) return spirv;
-        int interfaceStart = 4 + terminator / sizeof(uint);
+        SpirvLiteral.EntryPointName(entry.Words, out int interfaceStart);
         var entryIds = entry.Words[interfaceStart..];
         if (!entryIds.Contains(keep) || !entryIds.Contains(duplicate)) return spirv;
 
