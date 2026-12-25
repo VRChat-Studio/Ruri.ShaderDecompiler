@@ -35,6 +35,13 @@ internal sealed class DecompilePipeline
 
     public DecompileResult Run(byte[] binary, DecompileOptions options)
     {
+        // The pipeline instance belongs to one worker and is reused across requests.
+        // Clear all per-run diagnostics before anything can fail, including format
+        // detection or a later stage that never reaches the native backend.
+        _frontend.ResetDiagnostics();
+        _driver.ResetDiagnostics();
+        _structurer.ResetRunState();
+
         SerializedProgramData symbols = options.Symbols ?? new SerializedProgramData();
         ShaderBinaryFormat format = ShaderBinaryFormatDetector.Detect(options.Format, binary);
         uint shaderModel = options.ShaderModel; // Experimental DX11: honor the caller's explicit target.

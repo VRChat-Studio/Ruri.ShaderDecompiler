@@ -49,6 +49,8 @@ public sealed class SpirvFrontend
 
     public string? LastFailure { get; private set; }
 
+    internal void ResetDiagnostics() => LastFailure = null;
+
     internal FrontendOutput Convert(ShaderBinaryFormat format, byte[] binary, uint shaderModel = 0) => format switch
     {
         ShaderBinaryFormat.Dxbc => ConvertContainer(binary, rawLlvm: false, shaderModel == 50 && DxbcContainer.IsComputeShaderModel50(binary)),

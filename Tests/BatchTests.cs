@@ -15,6 +15,7 @@ using var decompiler = new ShaderDecompiler();
 CheckEquivalence();
 CheckOwnership();
 CheckInFlight();
+CheckP1Regressions();
 CheckBypassesAndFailures();
 CheckWindow();
 CheckStreaming();
@@ -183,10 +184,12 @@ void CheckBypassesAndFailures()
 
 void CheckInFlight()
 {
-    // Hold a vertex decompile at emission. With two workers the other one must be
-    // able to pass four duplicates and deliver the independent fragment request.
+    // Hold the first callback. With two workers the other one must be able to
+    // pass four duplicates and deliver the independent fragment request. The
+    // synchronization is deliberately outside VertexInputs so the collection is
+    // still an ordinary array eligible for reuse.
     using var release = new ManualResetEventSlim();
-    var inputs = new DelayedInputs(release);
+    var inputs = new[] { new VertexInputBinding(3, "NORMAL") };
     var batch = Enumerable.Range(0, 5).Select(i => (module, new DecompileOptions
     {
         Symbols = new() { EntryPoint = "vs", DebugName = i.ToString() },
@@ -196,9 +199,85 @@ void CheckInFlight()
     int calls = ShaderDecompileBatch.Run(batch, (i, r) =>
     {
         Check(r.Success && Interlocked.Increment(ref seen[i]) == 1, $"In-flight delivery {i}: {r.ErrorMessage}");
+        if (i == 0) Check(release.Wait(TimeSpan.FromSeconds(10)), "First callback blocked on a duplicate");
         if (i == 5) release.Set();
     }, 2, 100, default);
     Check(calls == 2 && seen.All(n => n == 1), "In-flight requests occupied both workers");
+}
+
+void CheckP1Regressions()
+{
+    CheckCustomVertexInputsAreNotReused();
+    CheckCustomCollectionsAreNotReadByTheFeeder();
+    CheckDiagnosticsArePerRequest();
+}
+
+void CheckCustomVertexInputsAreNotReused()
+{
+    var first = new DecompileOptions
+    {
+        Symbols = new() { EntryPoint = "vs" },
+        VertexInputs = new[] { new VertexInputBinding(3, "NORMAL") },
+    };
+    var second = new DecompileOptions
+    {
+        Symbols = new() { EntryPoint = "vs" },
+        VertexInputs = new ThrowingEnumerationInputs(),
+    };
+    var results = new DecompileResult[2];
+
+    int calls = ShaderDecompileBatch.Run([(module, first), (module, second)],
+        (index, result) => results[index] = result, 1, 100, default);
+
+    Check(calls == 2, "Custom vertex inputs were reused");
+    Check(results[0].Success, "Standard vertex input request failed");
+    Check(!results[1].Success && results[1].FailedStage == DecompileStage.SourceEmission,
+        "Custom vertex input enumeration failure was hidden");
+    Check(results[1].NativeToolDiagnostics is null, "Custom vertex input failure inherited native diagnostics");
+}
+
+void CheckCustomCollectionsAreNotReadByTheFeeder()
+{
+    int ownerThread = Environment.CurrentManagedThreadId;
+    var binders = new OwnerThrowingBinders(ownerThread);
+    var binderOptions = new DecompileOptions { SymbolBinders = binders };
+    var binderResult = (DecompileResult?)null;
+
+    int calls = ShaderDecompileBatch.Run([(module, binderOptions)], (_, value) => binderResult = value,
+        1, 100, default);
+
+    Check(calls == 1 && binderResult?.Success == true, "Custom binder collection request failed");
+    Check(!binders.ReadByOwner, "Feeder read a custom binder collection");
+
+    var inputs = new ThrowingIndexerInputs();
+    var inputOptions = new DecompileOptions { VertexInputs = inputs };
+    var inputResult = (DecompileResult?)null;
+    calls = ShaderDecompileBatch.Run([(module, inputOptions)], (_, value) => inputResult = value,
+        1, 100, default);
+
+    Check(calls == 1 && inputResult?.Success == true, "Custom vertex collection request failed");
+    Check(!inputs.ReadByProducer, "Feeder indexed a custom vertex collection");
+}
+
+void CheckDiagnosticsArePerRequest()
+{
+    byte[] noEntryPoint = module[..40];
+    byte[] invalid = [1, 2, 3];
+    var batch = new Request[]
+    {
+        (module, new()),
+        (noEntryPoint, new()),
+        (module, new()),
+        (invalid, new()),
+    };
+    var results = Run(batch, 3, workers: 1);
+
+    Check(!results[1].Success && results[1].FailedStage == DecompileStage.SourceEmission &&
+        results[1].NativeToolDiagnostics?.Contains("spirv-cross", StringComparison.Ordinal) == true,
+        "Missing the no-entry-point native diagnostic");
+    Check(!results[3].Success && results[3].FailedStage == DecompileStage.FrontendConversion &&
+        results[3].NativeToolDiagnostics is null,
+        "Frontend failure inherited a prior request diagnostic");
 }
 
 void CheckWindow()
@@ -282,16 +361,51 @@ void CheckStreaming()
     catch (Exception ex) when (ex == feedFailure) { }
 }
 
-sealed class DelayedInputs(ManualResetEventSlim release) : IReadOnlyList<VertexInputBinding>
+sealed class ThrowingEnumerationInputs : IReadOnlyList<VertexInputBinding>
 {
     public int Count => 1;
     public VertexInputBinding this[int i] => new(3, "NORMAL");
-    public IEnumerator<VertexInputBinding> GetEnumerator()
+    public IEnumerator<VertexInputBinding> GetEnumerator() => throw new InvalidOperationException("enumerator failure");
+
+    System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+}
+
+sealed class ThrowingIndexerInputs : IReadOnlyList<VertexInputBinding>
+{
+    public bool ReadByProducer { get; private set; }
+    public int Count => 1;
+    public VertexInputBinding this[int i]
     {
-        if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("Blocked on a duplicate");
-        yield return this[0];
+        get
+        {
+            ReadByProducer = true;
+            throw new InvalidOperationException("producer must not index this collection");
+        }
     }
 
+    public IEnumerator<VertexInputBinding> GetEnumerator() => Array.Empty<VertexInputBinding>().AsEnumerable().GetEnumerator();
+    System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+}
+
+sealed class OwnerThrowingBinders(int ownerThread) : IReadOnlyList<IModuleSymbolBinder>
+{
+    public bool ReadByOwner { get; private set; }
+    public int Count
+    {
+        get
+        {
+            if (Environment.CurrentManagedThreadId == ownerThread)
+            {
+                ReadByOwner = true;
+                throw new InvalidOperationException("producer must not read this collection");
+            }
+
+            return 0;
+        }
+    }
+
+    public IModuleSymbolBinder this[int i] => throw new InvalidOperationException("producer must not index this collection");
+    public IEnumerator<IModuleSymbolBinder> GetEnumerator() => Array.Empty<IModuleSymbolBinder>().AsEnumerable().GetEnumerator();
     System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
 }
 

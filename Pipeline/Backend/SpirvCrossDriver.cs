@@ -34,6 +34,8 @@ internal sealed unsafe class SpirvCrossDriver
 
     public string? LastFailure { get; private set; }
 
+    internal void ResetDiagnostics() => LastFailure = null;
+
     public string? Emit(ReadOnlySpan<byte> spirv, EmissionPlan plan)
     {
         LastFailure = null;

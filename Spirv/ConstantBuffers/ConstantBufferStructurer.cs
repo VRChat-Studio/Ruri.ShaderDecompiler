@@ -64,6 +64,13 @@ internal sealed class ConstantBufferStructurer
     /// failure dump so an unstructured buffer is always attributable.</summary>
     public string LastRewriteSummary { get; private set; } = string.Empty;
 
+    internal void ResetRunState()
+    {
+        LastRewriteApplied = false;
+        LastRewriteSummary = string.Empty;
+        _resolvedBlockNames.Clear();
+    }
+
     /// <summary>
     /// The resolved buffer name for a binding, if this run claimed it. Symbol
     /// injection uses it to give a block its friendly name even when the rewrite

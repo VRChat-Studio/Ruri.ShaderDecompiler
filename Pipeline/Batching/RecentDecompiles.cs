@@ -35,8 +35,17 @@ internal sealed class RecentDecompiles
     private Entry? FindOrAdd(byte[] binary, DecompileOptions options)
     {
         if (binary is not { Length: > 0 and <= MaxKeyBytes } ||
-            options is not { KeepIntermediates: false, SymbolBinders.Count: 0 } ||
+            options is not { KeepIntermediates: false } ||
             !string.IsNullOrWhiteSpace(options.DebugDumpDirectory)) return null;
+
+        // Key construction runs on the producer thread. Do not touch Count or an
+        // indexer supplied by an arbitrary IReadOnlyList: the host may implement
+        // those members with blocking or side-effecting code. The pipeline remains
+        // responsible for reading an ineligible collection on its worker thread.
+        if (!BatchOptionWriter.IsKnownCollection(options.VertexInputs) ||
+            !BatchOptionWriter.IsKnownCollection(options.SymbolBinders) ||
+            options.SymbolBinders is null || options.SymbolBinders.Count != 0)
+            return null;
 
         ReadOnlySpan<byte> key = default;
         for (int i = 0; i < _window.Length; i++)

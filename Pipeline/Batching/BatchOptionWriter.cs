@@ -7,6 +7,13 @@ internal sealed class BatchOptionWriter(int byteLimit)
 {
     private readonly ArrayBufferWriter<byte> _scratch = new();
 
+    // Reading Count and the indexer is part of key construction on the feeder
+    // thread. Only these two concrete collections have the ordinary, immediate
+    // read behavior the batch can rely on. An arbitrary IReadOnlyList may block,
+    // throw, or produce different values when it is enumerated by the pipeline.
+    internal static bool IsKnownCollection<T>(IReadOnlyList<T>? values)
+        => values is null || values.GetType() == typeof(T[]) || values.GetType() == typeof(List<T>);
+
     // Fixed-width values and length-prefixed strings/lists in input order. Keep this
     // in sync with the stored symbol fields. DebugName labels diagnostics and
     // UnityMetadata is pass-through only. Computed getters just repeat stored fields.
@@ -79,6 +86,9 @@ internal sealed class BatchOptionWriter(int byteLimit)
 
     private void Write<T>(IReadOnlyList<T>? values, Action<BatchOptionWriter, T> write)
     {
+        if (!IsKnownCollection(values))
+            throw new NotSupportedException("Batch reuse requires an array or List<T> option collection.");
+
         int count = values?.Count ?? -1;
         Write(count);
         for (int i = 0; i < count; i++) write(this, values![i]);
