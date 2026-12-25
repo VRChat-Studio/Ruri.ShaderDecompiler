@@ -60,8 +60,12 @@ public static class SpvOpCode
     public const ushort OpVariable = 59;
     public const ushort OpLoad = 61;
     public const ushort OpStore = 62;
+    public const ushort OpCopyMemory = 63;
+    public const ushort OpCopyMemorySized = 64;
     public const ushort OpAccessChain = 65;
     public const ushort OpInBoundsAccessChain = 66;
+    public const ushort OpPtrAccessChain = 67;
+    public const ushort OpInBoundsPtrAccessChain = 70;
     public const ushort OpFunction = 54;
     public const ushort OpFunctionParameter = 55;
     public const ushort OpFunctionEnd = 56;
@@ -104,6 +108,7 @@ public static class SpvOpCode
     public const ushort OpVectorShuffle = 79;
     public const ushort OpCompositeExtract = 81;
     public const ushort OpCompositeInsert = 82;
+    public const ushort OpCopyObject = 83;
 
     // --- image ------------------------------------------------------------
     public const ushort OpSampledImage = 86;

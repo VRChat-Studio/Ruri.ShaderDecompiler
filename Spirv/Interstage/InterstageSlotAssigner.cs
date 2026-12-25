@@ -36,7 +36,10 @@ internal static class InterstageSlotAssigner
         out Dictionary<uint, uint>? deferred)
     {
         SpirvModule module = SpirvModule.Parse(spirv);
-        HashSet<uint> interstage = CollectInterstageVariables(module, out deferred);
+        HashSet<uint> interstage = CollectInterstageVariables(module, out deferred, out bool repaired);
+        // Entry selection (including after binding) and SPIRV-Cross must see
+        // the same interfaces, even if there are no locations to rewrite.
+        if (repaired) spirv = module.ToBytes();
         if (deferred is not null && !deferShared)
         {
             interstage.UnionWith(SelectSharedVariables(spirv, preferredName, deferred));
@@ -50,7 +53,9 @@ internal static class InterstageSlotAssigner
     {
         var entry = SpirvModule.FindEntryPoint(spirv, preferredName, out _);
         var ids = new HashSet<uint>();
-        foreach (uint id in InterfaceIds(entry))
+        int start = InterfaceStart(entry);
+        if (start < 0) return ids;
+        foreach (uint id in entry[start..])
         {
             if (shared.TryGetValue(id, out uint storage) && IsInterstage(storage, entry[1]))
                 ids.Add(id);
@@ -69,7 +74,6 @@ internal static class InterstageSlotAssigner
         }
 
         var componentById = new Dictionary<uint, uint>();
-        var componentDecorations = new List<SpirvInstruction>();
         var locationDecorations = new List<SpirvInstruction>();
 
         foreach (SpirvInstruction instruction in module.Instructions)
@@ -83,7 +87,6 @@ internal static class InterstageSlotAssigner
             {
                 case Decoration.Component:
                     componentById[instruction[1]] = instruction[3];
-                    componentDecorations.Add(instruction);
                     break;
                 case Decoration.Location:
                     locationDecorations.Add(instruction);
@@ -102,9 +105,11 @@ internal static class InterstageSlotAssigner
             location[3] = (uint)ScalarLocation(location[3], component);
         }
 
-        foreach (SpirvInstruction component in componentDecorations)
+        // OpNop is only valid inside a block, never in the annotation section.
+        if (componentById.Count != 0)
         {
-            component.MakeNop();
+            module.Instructions.RemoveAll(i => i.OpCode == SpvOpCode.OpDecorate && i.WordCount >= 4
+                && i[2] == Decoration.Component && componentById.ContainsKey(i[1]));
         }
 
         return module.ToBytes();
@@ -115,9 +120,11 @@ internal static class InterstageSlotAssigner
         || (storageClass == StorageClass.Input && executionModel != VertexExecutionModel);
 
     // Single-entry modules keep the storage-class rule, even with an incomplete interface list.
-    private static HashSet<uint> CollectInterstageVariables(SpirvModule module, out Dictionary<uint, uint>? shared)
+    private static HashSet<uint> CollectInterstageVariables(SpirvModule module, out Dictionary<uint, uint>? shared,
+        out bool repaired)
     {
         shared = null;
+        repaired = false;
         uint? model = null;
         var interstage = new HashSet<uint>();
         foreach (SpirvInstruction instruction in module.Instructions)
@@ -125,7 +132,7 @@ internal static class InterstageSlotAssigner
             if (instruction.OpCode == SpvOpCode.OpEntryPoint && instruction.WordCount >= 3)
             {
                 if (model.HasValue)
-                    return CollectInterfaces(module, out shared);
+                    return CollectInterfaces(module, out shared, out repaired);
                 model = instruction[1];
             }
             else if (instruction.OpCode == SpvOpCode.OpVariable && instruction.WordCount >= 4
@@ -138,7 +145,8 @@ internal static class InterstageSlotAssigner
         return interstage;
     }
 
-    private static HashSet<uint> CollectInterfaces(SpirvModule module, out Dictionary<uint, uint>? shared)
+    private static HashSet<uint> CollectInterfaces(SpirvModule module, out Dictionary<uint, uint>? shared,
+        out bool repaired)
     {
         var storageById = new Dictionary<uint, uint>();
         foreach (SpirvInstruction variable in module.Instructions)
@@ -148,12 +156,17 @@ internal static class InterstageSlotAssigner
                 storageById[variable[2]] = variable[3];
         }
 
+        var usage = new InterfaceUsage(module, storageById);
+        repaired = false;
         var interstage = new HashSet<uint>();
         var preserved = new HashSet<uint>();
         foreach (SpirvInstruction entry in module.Instructions)
         {
             if (entry.OpCode != SpvOpCode.OpEntryPoint) continue;
-            foreach (uint id in InterfaceIds(entry.Words))
+            int start = InterfaceStart(entry.Words);
+            if (start < 0) continue;
+            if (usage.AppendMissing(entry, start)) repaired = true;
+            foreach (uint id in entry.Words[start..])
             {
                 if (!storageById.TryGetValue(id, out uint storage)) continue;
                 if (IsInterstage(storage, entry[1])) interstage.Add(id);
@@ -172,11 +185,11 @@ internal static class InterstageSlotAssigner
         return interstage;
     }
 
-    private static ReadOnlySpan<uint> InterfaceIds(ReadOnlySpan<uint> entry)
+    private static int InterfaceStart(ReadOnlySpan<uint> entry)
     {
         // The NUL terminator and padding occupy the rest of the name's last word.
-        if (entry.Length < 4) return [];
+        if (entry.Length < 4) return -1;
         int terminator = MemoryMarshal.AsBytes(entry[3..]).IndexOf((byte)0);
-        return terminator < 0 ? [] : entry[(4 + terminator / sizeof(uint))..];
+        return terminator < 0 ? -1 : 4 + terminator / sizeof(uint);
     }
 }
