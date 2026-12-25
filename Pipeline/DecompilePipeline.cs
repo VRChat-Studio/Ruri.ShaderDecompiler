@@ -54,7 +54,8 @@ internal sealed class DecompilePipeline
             if (shaderModel == 50) spirv = LegacyDx11GeometryStreamLowering.Apply(spirv);
 
             stage = DecompileStage.InterstageSlotAssignment;
-            spirv = InterstageSlotAssigner.Assign(spirv);
+            spirv = InterstageSlotAssigner.Assign(spirv, symbols.EntryPoint,
+                deferShared: options.SymbolBinders.Count != 0, out var deferred);
             if (format == ShaderBinaryFormat.Dxbc && shaderModel == 50)
                 spirv = LegacyDx11LayerOutputLowering.Apply(spirv, binary, options.TessellationVertex);
             deepestModule = spirv;
@@ -68,6 +69,20 @@ internal sealed class DecompilePipeline
 
             stage = DecompileStage.SymbolBinding;
             List<BoundMemberName> bound = Bind(options, structured, symbols);
+            if (deferred is not null)
+            {
+                // A binder can change the entry point. Finalize only the IDs whose
+                // role depends on that choice, including in the captured snapshots.
+                stage = DecompileStage.InterstageSlotAssignment;
+                var sharedIds = InterstageSlotAssigner.SelectSharedVariables(structured, symbols.EntryPoint, deferred);
+                structured = InterstageSlotAssigner.Rewrite(structured, sharedIds);
+                deepestModule = structured;
+                if (captureStages)
+                {
+                    result.SpirvAfterFrontend = InterstageSlotAssigner.Rewrite(spirv, sharedIds);
+                    result.SpirvAfterStructuring = structured;
+                }
+            }
 
             stage = DecompileStage.SymbolInjection;
             (byte[] injected, List<FlattenedBlock> flattened) = Inject(structured, symbols, bound, frontend.PreserveComputeUavNamespace);

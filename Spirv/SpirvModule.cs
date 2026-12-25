@@ -118,6 +118,34 @@ public sealed class SpirvModule
         return words;
     }
 
+    /// <summary>Return the named OpEntryPoint, or the first declaration on a miss.
+    /// Slot assignment needs its interface IDs and emission needs the same name and model.</summary>
+    internal static ReadOnlySpan<uint> FindEntryPoint(byte[] spirv, string? preferredName, out string? name)
+    {
+        var reader = new InstructionReader(ReadWords(spirv));
+        ReadOnlySpan<uint> first = [];
+        name = null;
+        while (reader.MoveNext())
+        {
+            var entry = reader.Current;
+            if (reader.OpCode != SpvOpCode.OpEntryPoint || entry.Length < 3) continue;
+
+            string candidate = SpirvLiteral.ReadString(entry, 3);
+            if (first.IsEmpty)
+            {
+                first = entry;
+                name = candidate;
+                if (string.IsNullOrWhiteSpace(preferredName)) break;
+            }
+            if (string.Equals(candidate, preferredName, StringComparison.Ordinal))
+            {
+                name = candidate;
+                return entry;
+            }
+        }
+        return first;
+    }
+
     public static SpirvModule Parse(ReadOnlySpan<byte> bytes)
     {
         uint[] words = ReadWords(bytes).ToArray();

@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace Ruri.ShaderTools.Spirv.Interstage;
 
 /// <summary>
@@ -30,17 +32,37 @@ internal static class InterstageSlotAssigner
     internal static ulong ScalarLocation(uint register, uint component)
         => (ulong)register * ComponentsPerRegister + component;
 
-    public static byte[] Assign(byte[] spirv)
+    public static byte[] Assign(byte[] spirv, string? preferredName, bool deferShared,
+        out Dictionary<uint, uint>? deferred)
     {
         SpirvModule module = SpirvModule.Parse(spirv);
-
-        uint? executionModel = FindExecutionModel(module);
-        if (executionModel is null)
+        HashSet<uint> interstage = CollectInterstageVariables(module, out deferred);
+        if (deferred is not null && !deferShared)
         {
-            return spirv;
+            interstage.UnionWith(SelectSharedVariables(spirv, preferredName, deferred));
+            deferred = null;
         }
 
-        HashSet<uint> interstage = CollectInterstageVariables(module, executionModel.Value);
+        return Rewrite(spirv, module, interstage);
+    }
+
+    public static HashSet<uint> SelectSharedVariables(byte[] spirv, string? preferredName, Dictionary<uint, uint> shared)
+    {
+        var entry = SpirvModule.FindEntryPoint(spirv, preferredName, out _);
+        var ids = new HashSet<uint>();
+        foreach (uint id in InterfaceIds(entry))
+        {
+            if (shared.TryGetValue(id, out uint storage) && IsInterstage(storage, entry[1]))
+                ids.Add(id);
+        }
+        return ids;
+    }
+
+    public static byte[] Rewrite(byte[] spirv, HashSet<uint> interstage)
+        => interstage.Count == 0 ? spirv : Rewrite(spirv, SpirvModule.Parse(spirv), interstage);
+
+    private static byte[] Rewrite(byte[] spirv, SpirvModule module, HashSet<uint> interstage)
+    {
         if (interstage.Count == 0)
         {
             return spirv;
@@ -88,41 +110,73 @@ internal static class InterstageSlotAssigner
         return module.ToBytes();
     }
 
-    private static uint? FindExecutionModel(SpirvModule module)
+    private static bool IsInterstage(uint storageClass, uint executionModel)
+        => (storageClass == StorageClass.Output && executionModel != FragmentExecutionModel)
+        || (storageClass == StorageClass.Input && executionModel != VertexExecutionModel);
+
+    // Single-entry modules keep the storage-class rule, even with an incomplete interface list.
+    private static HashSet<uint> CollectInterstageVariables(SpirvModule module, out Dictionary<uint, uint>? shared)
     {
+        shared = null;
+        uint? model = null;
+        var interstage = new HashSet<uint>();
         foreach (SpirvInstruction instruction in module.Instructions)
         {
             if (instruction.OpCode == SpvOpCode.OpEntryPoint && instruction.WordCount >= 3)
             {
-                return instruction[1];
+                if (model.HasValue)
+                    return CollectInterfaces(module, out shared);
+                model = instruction[1];
             }
-        }
-
-        return null;
-    }
-
-    private static HashSet<uint> CollectInterstageVariables(SpirvModule module, uint executionModel)
-    {
-        var interstage = new HashSet<uint>();
-
-        foreach (SpirvInstruction instruction in module.Instructions)
-        {
-            if (instruction.OpCode != SpvOpCode.OpVariable || instruction.WordCount < 4)
-            {
-                continue;
-            }
-
-            uint storageClass = instruction[3];
-            bool isInterstage =
-                (storageClass == StorageClass.Output && executionModel != FragmentExecutionModel)
-                || (storageClass == StorageClass.Input && executionModel != VertexExecutionModel);
-
-            if (isInterstage)
+            else if (instruction.OpCode == SpvOpCode.OpVariable && instruction.WordCount >= 4
+                && model.HasValue && IsInterstage(instruction[3], model.Value))
             {
                 interstage.Add(instruction[2]);
             }
         }
 
         return interstage;
+    }
+
+    private static HashSet<uint> CollectInterfaces(SpirvModule module, out Dictionary<uint, uint>? shared)
+    {
+        var storageById = new Dictionary<uint, uint>();
+        foreach (SpirvInstruction variable in module.Instructions)
+        {
+            if (variable.OpCode == SpvOpCode.OpVariable && variable.WordCount >= 4
+                && variable[3] is StorageClass.Input or StorageClass.Output)
+                storageById[variable[2]] = variable[3];
+        }
+
+        var interstage = new HashSet<uint>();
+        var preserved = new HashSet<uint>();
+        foreach (SpirvInstruction entry in module.Instructions)
+        {
+            if (entry.OpCode != SpvOpCode.OpEntryPoint) continue;
+            foreach (uint id in InterfaceIds(entry.Words))
+            {
+                if (!storageById.TryGetValue(id, out uint storage)) continue;
+                if (IsInterstage(storage, entry[1])) interstage.Add(id);
+                else preserved.Add(id);
+            }
+        }
+
+        // Only IDs with conflicting roles depend on the selected entry. Leave
+        // them intact unless that entry uses them as interstage variables.
+        shared = null;
+        foreach (uint id in preserved)
+        {
+            if (interstage.Remove(id))
+                (shared ??= new())[id] = storageById[id];
+        }
+        return interstage;
+    }
+
+    private static ReadOnlySpan<uint> InterfaceIds(ReadOnlySpan<uint> entry)
+    {
+        // The NUL terminator and padding occupy the rest of the name's last word.
+        if (entry.Length < 4) return [];
+        int terminator = MemoryMarshal.AsBytes(entry[3..]).IndexOf((byte)0);
+        return terminator < 0 ? [] : entry[(4 + terminator / sizeof(uint))..];
     }
 }
