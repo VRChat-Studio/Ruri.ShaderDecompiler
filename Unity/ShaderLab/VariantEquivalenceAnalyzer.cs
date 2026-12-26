@@ -11,130 +11,147 @@ namespace Ruri.ShaderTools.Unity.ShaderLab;
 /// </summary>
 internal static class VariantEquivalenceAnalyzer
 {
-    // EnumerateProgramSlots orders a direct graphics pass vertex first.
-    private const int Vertex = 1, Fragment = 2;
-    internal const int Shared = Vertex | Fragment;
+    // Bits follow EnumerateProgramSlots (V, F, G). All arrays below are in
+    // pipeline order (V, optional G, F), including the reported statistics.
+    internal const int Vertex = 1, Fragment = 2, Geometry = 4;
+    internal const int Shared = Vertex | Fragment, VGF = Shared | Geometry;
 
     private sealed record Dimension(int Group, string[] Names, HashSet<ushort> Indices)
     {
         public int States => Indices.Count + 1;
     }
 
-    internal static void ScopeSharedGroups(UnitySerializedPass pass, List<string> names,
+    internal static bool ScopeSharedGroups(UnitySerializedPass pass, List<string> names,
         List<KeywordGroup> groups, ShaderLabPassDirectives directives)
     {
         var report = directives.ReportStageStatistics;
-        long? vertexPragmas = report is null ? null : PragmaVariants(Vertex);
-        long? fragmentPragmas = report is null ? null : PragmaVariants(Fragment);
-        var vertex = LegacyDx11VariantRouting.BuildStage(pass.ProgVertex!.SubPrograms);
-        var fragment = LegacyDx11VariantRouting.BuildStage(pass.ProgFragment!.SubPrograms);
-        var indices = vertex.Keywords.ToDictionary(index => names[index], StringComparer.Ordinal);
+        bool geometry = pass.ProgGeometry?.SubPrograms.Count > 0;
+        int full = geometry ? VGF : Shared;
+        int[] bits = geometry ? [Vertex, Geometry, Fragment] : [Vertex, Fragment];
+        string[] labels = geometry ? ["Vertex", "Geometry", "Fragment"] : ["Vertex", "Fragment"];
+        var slots = labels.Select(label => pass.GetProgramSlot(label)!).ToArray();
+        var routes = slots.Select(slot => LegacyDx11VariantRouting.BuildStage(slot.SubPrograms)).ToArray();
+        var indices = routes[0].Keywords.ToDictionary(index => names[index], StringComparer.Ordinal);
         var dimensions = groups.Select((group, index) => (group, index))
-            .Where(pair => pair.group.StageMask == Shared)
+            .Where(pair => pair.group.StageMask == full)
             .Select(pair => new Dimension(pair.index, pair.group.Keywords.ToArray(),
                 pair.group.Keywords.Select(name => indices[name]).ToHashSet())).ToArray();
+        var originalPragmas = report is null ? null : bits.Select(bit => PragmaVariants(bit, false)).ToArray();
 
-        // Scoping either stage can introduce the D3D11 pragma wrapper and move
-        // every inline body in this pass, even those of the untouched stage.
-        var rows = pass.ProgVertex.SubPrograms.Concat(pass.ProgFragment.SubPrograms);
-        if (rows.Any(row => row.SourceCode?.Contains("__LINE__", StringComparison.Ordinal) == true))
-        {
-            Skip(MacroDependency);
-            return;
-        }
+        // Scoping can introduce a pragma wrapper and move all inline bodies.
+        if (slots.SelectMany(slot => slot.SubPrograms).Any(row => row.SourceCode is { } body
+            && (body.Contains("__LINE__", StringComparison.Ordinal)
+                || (geometry && (body.Contains('#') || body.Contains('\\'))))))
+            return Skip(MacroDependency);
 
         IEnumerable<int> LocalGroupSizes(int stage)
             => groups.Where(group => group.StageMask == stage).Select(group => group.Keywords.Count);
 
-        // Reject ambiguous conditions and passes that might rely on the external
-        // build filter to supply a partner for an otherwise missing projection.
-        if (rows.Any(p => p.KeywordIndices.Distinct().Count() != p.KeywordIndices.Count)
-            || LegacyDx11VariantRouting.ProveFamilies(names, vertex, fragment,
-                LocalGroupSizes(Vertex), LocalGroupSizes(Fragment)) is null)
+        IEnumerable<LegacyDx11VariantRouting.GeometryFamily>? families = null;
+        if (geometry)
         {
-            Skip(UnprovenRouting);
-            return;
+            families = LegacyDx11VariantRouting.ProveGeometryFamilies(names, routes[0], routes[1], routes[2],
+                LocalGroupSizes(Vertex), LocalGroupSizes(Geometry), LocalGroupSizes(Fragment));
+            if (families is null) return Skip(UnprovenRouting);
         }
+        else if (LegacyDx11VariantRouting.ProveFamilies(names, routes[0], routes[1],
+            LocalGroupSizes(Vertex), LocalGroupSizes(Fragment)) is null)
+            return Skip(UnprovenRouting);
 
         var writer = new BatchOptionWriter(256 * 1024, requireCompleteCollections: true);
-        var vs = Stage.Read(pass.ProgVertex, writer);
-        var ps = Stage.Read(pass.ProgFragment, writer);
-        if (vs is null || ps is null)
+        var stages = new Stage[slots.Length];
+        for (int s = 0; s < slots.Length; s++)
         {
-            Skip(UnavailableProgram);
-            return;
+            if (Stage.Read(slots[s], writer) is not { } stage) return Skip(UnavailableProgram);
+            stages[s] = stage;
         }
 
-        var v = dimensions.Select(vs.Check).ToArray();
-        var f = dimensions.Select(ps.Check).ToArray();
-        int vertexCount = vs.Count, fragmentCount = ps.Count;
+        if (families is not null)
+        {
+            // Previously even a GS-local group was declared on all stages.
+            // Check the two stages that would lose visibility of its macros.
+            var local = groups.Where(g => g.StageMask == Geometry).SelectMany(g => g.Keywords).ToArray();
+            if (local.Any(IsProtected)) return Skip(ProtectedKeyword);
+            if (local.Length > 0 && (stages[0].DependsOn(local) || stages[2].DependsOn(local)))
+                return Skip(MacroDependency);
+            if (!LegacyDx11GeometryInterfaceLinker.ValidateForScoping(families))
+                return Skip(UnprovenGeometryInterface);
+        }
+
+        var decisions = stages.Select(stage => dimensions.Select(stage.Check).ToArray()).ToArray();
+        var counts = stages.Select(stage => stage.Count).ToArray();
+        var masks = new int[dimensions.Length];
         var interchangeable = new List<int>();
         for (int i = 0; i < dimensions.Length; i++)
         {
-            if (v[i] == RemovedFromStage && f[i] == RemovedFromStage)
-                interchangeable.Add(i);
-            else if (v[i] == RemovedFromStage)
-                vertexCount /= dimensions[i].States;
-            else if (f[i] == RemovedFromStage)
-                fragmentCount /= dimensions[i].States;
+            int required = 0;
+            for (int s = 0; s < stages.Length; s++)
+                if (decisions[s][i] != RemovedFromStage) required |= bits[s];
+            if (required == 0) interchangeable.Add(i);
+            else Assign(i, required);
         }
 
-        // Keep each interchangeable group bound on exactly one stage. Price the
-        // remaining choices after accounting for all forced stage assignments.
-        var (vertexCost, fragmentCost) = UnitCosts(directives.VariantCostProfile, vs, ps);
-        var keepOnVertex = ChooseVertexBindings(vertexCount, fragmentCount,
-            interchangeable.Select(i => dimensions[i].States).ToArray(), fragmentCost / vertexCost);
-        if (keepOnVertex is null)
-        {
-            Skip(UnprovenRouting);
-            return;
-        }
+        // Forced assignments are priced first. Every interchangeable dimension
+        // must retain exactly one binding, even if every body was identical.
+        var prices = UnitCosts(directives.VariantCostProfile, stages);
+        var states = interchangeable.Select(i => dimensions[i].States).ToArray();
+        var bindings = geometry
+            ? ChooseGeometryBindings(counts[0], counts[1], counts[2], states, prices[0], prices[1], prices[2])
+            : ChooseVertexBindings(counts[0], counts[1], states, prices[1] / prices[0])?
+                .Select(keep => keep ? Vertex : Fragment).ToArray();
+        if (bindings is null) return Skip(UnprovenRouting);
         for (int j = 0; j < interchangeable.Count; j++)
-        {
-            int i = interchangeable[j];
-            if (keepOnVertex[j])
-            {
-                v[i] = KeptForKeywordSpace;
-                fragmentCount /= dimensions[i].States;
-            }
-            else
-            {
-                f[i] = KeptForKeywordSpace;
-                vertexCount /= dimensions[i].States;
-            }
-        }
+            Assign(interchangeable[j], bindings[j]);
 
-        if (!vs.Verify(dimensions, v, vertexCount) || !ps.Verify(dimensions, f, fragmentCount))
-        {
-            Skip(UnprovenRouting);
-            return;
-        }
+        // Each projected row is program-identical to its original partner in
+        // the proven family. The selected labels themselves need not still match.
+        for (int s = 0; s < stages.Length; s++)
+            if (!stages[s].Verify(dimensions, decisions[s], counts[s])) return Skip(UnprovenRouting);
 
         for (int i = 0; i < dimensions.Length; i++)
         {
             int index = dimensions[i].Group;
-            // There is deliberately no empty mask, even when both stages agree.
-            int mask = v[i] == RemovedFromStage ? Fragment : f[i] == RemovedFromStage ? Vertex : Shared;
-            groups[index] = groups[index] with { StageMask = mask };
+            groups[index] = groups[index] with { StageMask = masks[i] };
         }
-        Report(Vertex, vs.Count, vs.DistinctPrograms, vertexCount, v, vertexCost);
-        Report(Fragment, ps.Count, ps.DistinctPrograms, fragmentCount, f, fragmentCost);
+        for (int s = 0; s < stages.Length; s++)
+            Report(s, stages[s].DistinctPrograms, counts[s], decisions[s], prices[s]);
+        return true;
 
-        void Skip(ShaderLabKeywordDisposition reason)
+        void Assign(int i, int required)
         {
-            if (report is null) return;
-            var decisions = Enumerable.Repeat(reason, dimensions.Length).ToArray();
-            int vc = pass.ProgVertex.SubPrograms.Count, fc = pass.ProgFragment.SubPrograms.Count;
-            Report(Vertex, vc, null, vc, decisions);
-            Report(Fragment, fc, null, fc, decisions);
+            // No two-stage suffix and no duplicate declaration. If two stages
+            // require the group, the third must keep it too.
+            int mask = required is Vertex or Geometry or Fragment ? required : full;
+            masks[i] = mask;
+            for (int s = 0; s < stages.Length; s++)
+            {
+                if ((mask & bits[s]) == 0)
+                    counts[s] /= dimensions[i].States;
+                else if (decisions[s][i] == RemovedFromStage)
+                    decisions[s][i] = mask == full ? UnsupportedStageMask : KeptForKeywordSpace;
+            }
         }
 
-        long? PragmaVariants(int stage)
+        bool Skip(ShaderLabKeywordDisposition reason)
+        {
+            if (report is not null)
+            {
+                var skipped = Enumerable.Repeat(reason, dimensions.Length).ToArray();
+                for (int s = 0; s < slots.Length; s++)
+                    Report(s, null, slots[s].SubPrograms.Count, skipped);
+            }
+            return false;
+        }
+
+        long? PragmaVariants(int stage, bool scoped)
         {
             long product = 1;
             foreach (var group in groups)
             {
-                if ((group.StageMask & stage) == 0) continue;
+                // Before GS scoping, pair-only and GS-only groups are global.
+                int mask = group.StageMask;
+                if (geometry && !scoped && mask is not (Vertex or Fragment)) mask = full;
+                if ((mask & stage) == 0) continue;
                 long states = group.Keywords.Count + 1L;
                 if (product > long.MaxValue / states) return null;
                 product *= states;
@@ -142,13 +159,12 @@ internal static class VariantEquivalenceAnalyzer
             return product;
         }
 
-        void Report(int stage, int original, int? distinct, int projected, ShaderLabKeywordDisposition[] decisions,
-            double? unitCost = null)
-            => report?.Invoke(new(stage == Vertex ? "Vertex" : "Fragment", original, distinct, projected,
-                dimensions.Select((d, i) => new ShaderLabKeywordDecision(Array.AsReadOnly(d.Names), decisions[i])).ToArray())
+        void Report(int s, int? distinct, int projected, ShaderLabKeywordDisposition[] results, double? unitCost = null)
+            => report?.Invoke(new(labels[s], slots[s].SubPrograms.Count, distinct, projected,
+                dimensions.Select((d, i) => new ShaderLabKeywordDecision(Array.AsReadOnly(d.Names), results[i])).ToArray())
             {
-                OriginalPragmaVariants = stage == Vertex ? vertexPragmas : fragmentPragmas,
-                ProjectedPragmaVariants = PragmaVariants(stage),
+                OriginalPragmaVariants = originalPragmas![s],
+                ProjectedPragmaVariants = PragmaVariants(bits[s], unitCost is not null),
                 EstimatedCompileCost = unitCost * projected is double cost && double.IsFinite(cost) ? cost : null,
             });
     }
@@ -156,19 +172,25 @@ internal static class VariantEquivalenceAnalyzer
     private const int LegacyWeight = 4, MaxHeuristicWeight = 8;
     private const int LegacyExactLimit = 12, MaxVertexGrowth = 2, MaxExtraVertices = 128;
 
-    private static (double Vertex, double Fragment) UnitCosts(ShaderLabVariantCostProfile? profile, Stage vs, Stage ps)
+    private static double[] UnitCosts(ShaderLabVariantCostProfile? profile, Stage[] stages)
     {
-        if (profile is { VertexRetention: > 0 and <= 1, FragmentRetention: > 0 and <= 1 })
+        bool geometry = stages.Length == 3;
+        if (profile is { VertexRetention: > 0 and <= 1, FragmentRetention: > 0 and <= 1 }
+            && (!geometry || profile.GeometryRetention is > 0 and <= 1))
         {
             double vertex = profile.VertexUnitCost * profile.VertexRetention;
             double fragment = profile.FragmentUnitCost * profile.FragmentRetention;
-            if (double.IsFinite(vertex) && vertex > 0 && double.IsFinite(fragment) && fragment > 0)
-                return (vertex, fragment);
+            double gs = (profile.GeometryUnitCost ?? 0) * profile.GeometryRetention;
+            double[] prices = geometry ? [vertex, gs, fragment] : [vertex, fragment];
+            if (prices.All(price => double.IsFinite(price) && price > 0)) return prices;
         }
 
-        // Count every catalog row, including repeated bodies. Text size is only a
-        // weak proxy for compiler work, so bound its influence in both directions.
-        return (1, Math.Clamp(ps.MeanBodyLength / vs.MeanBodyLength, LegacyWeight, MaxHeuristicWeight));
+        // Bound the influence of source length. Geometry can range from a tiny
+        // passthrough to an expensive unrolled stream emitter.
+        double Estimate(Stage stage, int min) =>
+            Math.Clamp(stage.MeanBodyLength / stages[0].MeanBodyLength, min, MaxHeuristicWeight);
+        double ps = Estimate(stages[^1], LegacyWeight);
+        return geometry ? [1, Estimate(stages[1], 1), ps] : [1, ps];
     }
 
     // Both counts include all interchangeable groups. With total state product S,
@@ -200,8 +222,7 @@ internal static class VariantEquivalenceAnalyzer
         int legacyVertices = states.Length <= LegacyExactLimit
             ? baseVertices * BestProduct(LegacyWeight, vertexCount)
             : LegacyGreedyVertices(vertexCount, fragmentCount, states);
-        long budget = Math.Min(vertexCount, Math.Min((long)MaxVertexGrowth * legacyVertices,
-            (long)legacyVertices + MaxExtraVertices));
+        long budget = VertexBudget(vertexCount, legacyVertices);
 
         // A larger ratio cannot change the ordering for Int32 row counts, even
         // when division of two finite measured prices overflowed to infinity.
@@ -227,6 +248,71 @@ internal static class VariantEquivalenceAnalyzer
                 }
             }
             return best;
+        }
+    }
+
+    private static long VertexBudget(int vertexCount, int baseline)
+        => Math.Min(vertexCount, Math.Min((long)MaxVertexGrowth * baseline, (long)baseline + MaxExtraVertices));
+
+    // For total interchangeable product S, VS and GS products X and Y determine
+    // the FS product S/(XY). Store one deterministic assignment per reachable
+    // pair. At most 30 dimensions fit in the catalog, using two bits each.
+    internal static int[]? ChooseGeometryBindings(int vertices, int geometries, int fragments, int[] states,
+        double vertexCost, double geometryCost, double fragmentCost)
+    {
+        if (states.Length == 0) return [];
+        int limit = Math.Min(vertices, Math.Min(geometries, fragments));
+        int total = 1;
+        foreach (int size in states)
+        {
+            if (size < 2 || total > limit / size) return null;
+            total *= size;
+        }
+        if (vertices % total != 0 || geometries % total != 0 || fragments % total != 0) return null;
+
+        var products = new Dictionary<(int V, int G), long> { [(1, 1)] = 0 };
+        for (int i = 0; i < states.Length; i++)
+        {
+            // Leaving the existing entry untouched assigns this group to FS.
+            foreach (var ((v, g), code) in products.ToArray())
+            {
+                Add((v, g * states[i]), code | (1L << (2 * i)));
+                Add((v * states[i], g), code | (2L << (2 * i)));
+            }
+        }
+
+        // No legacy geometry allocator existed. Use the same fixed-price
+        // reference as direct passes, pricing GS and FS equally for the cap.
+        int baseline = Best(1, LegacyWeight, LegacyWeight, vertices).Vertices;
+        // Scale extreme finite costs together so row multiplication cannot overflow.
+        int power = Math.Max(0, Math.ILogB(Math.Max(vertexCost, Math.Max(geometryCost, fragmentCost))) - 980);
+        long chosen = Best(Math.ScaleB(vertexCost, -power), Math.ScaleB(geometryCost, -power),
+            Math.ScaleB(fragmentCost, -power), VertexBudget(vertices, baseline)).Code;
+        return Enumerable.Range(0, states.Length).Select(i => ((chosen >> (2 * i)) & 3) switch
+        {
+            0 => Fragment, 1 => Geometry, _ => Vertex,
+        }).ToArray();
+
+        void Add((int V, int G) pair, long code)
+        {
+            if (!products.TryGetValue(pair, out long old) || code < old) products[pair] = code;
+        }
+
+        (int Vertices, long Code) Best(double vc, double gc, double fc, long budget)
+        {
+            var best = (double.PositiveInfinity, int.MaxValue, int.MaxValue, long.MaxValue);
+            int selected = 0;
+            foreach (var ((x, y), code) in products)
+            {
+                int v = vertices / total * x;
+                if (v > budget) continue;
+                int g = geometries / total * y, f = fragments / (x * y);
+                var candidate = (v * vc + g * gc + f * fc, f, g, code);
+                if (candidate.CompareTo(best) >= 0) continue;
+                best = candidate;
+                selected = v;
+            }
+            return (selected, best.Item4);
         }
     }
 
@@ -314,12 +400,14 @@ internal static class VariantEquivalenceAnalyzer
         {
             if (dimension.Names.Any(IsProtected)) return ProtectedKeyword;
             if (Count % dimension.States != 0) return IncompleteCoverage;
-            if (_bodies.Any(body => body.Contains('#') || body.Contains('\\')
-                || body.Contains("__FILE__", StringComparison.Ordinal)
-                || dimension.Names.Any(name => ContainsIdentifier(body, name))))
-                return MacroDependency;
+            if (DependsOn(dimension.Names)) return MacroDependency;
             return Project(dimension.Indices, dimension.States);
         }
+
+        public bool DependsOn(string[] names)
+            => _bodies.Any(body => body.Contains('#') || body.Contains('\\')
+                || body.Contains("__FILE__", StringComparison.Ordinal)
+                || names.Any(name => ContainsIdentifier(body, name)));
 
         public bool Verify(Dimension[] dimensions, ShaderLabKeywordDisposition[] decisions, int expected)
         {

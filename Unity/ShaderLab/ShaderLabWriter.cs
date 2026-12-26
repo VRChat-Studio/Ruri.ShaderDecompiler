@@ -22,17 +22,22 @@ public sealed record ShaderLabPassDirectives(IEnumerable<string> Annotations, Sh
     /// <summary>Optional measured costs for allocating interchangeable D3D11 keyword groups.</summary>
     public ShaderLabVariantCostProfile? VariantCostProfile { get; init; }
 
-    /// <summary>Optional per-pass observer for shared D3D11 vertex/fragment keyword analysis.</summary>
+    /// <summary>Optional per-pass observer in pipeline order (VS, optional GS, FS).</summary>
     public Action<ShaderLabStageStatistics>? ReportStageStatistics { get; init; }
 }
 
 /// <summary>
 /// Per-variant compile costs in the same units and fractions of catalog rows retained by the build.
-/// Both costs must be finite and positive, both fractions in (0, 1]. Invalid profiles fall back
+/// All active stage costs must be finite and positive, all fractions in (0, 1]. Invalid profiles fall back
 /// to the source-length heuristic for the entire pass. These estimates only affect pricing.
 /// </summary>
 public sealed record ShaderLabVariantCostProfile(double VertexUnitCost, double FragmentUnitCost,
-    double VertexRetention = 1, double FragmentRetention = 1);
+    double VertexRetention = 1, double FragmentRetention = 1)
+{
+    /// <summary>Required for measured pricing on geometry passes. Ignored on direct passes.</summary>
+    public double? GeometryUnitCost { get; init; }
+    public double GeometryRetention { get; init; } = 1;
+}
 
 /// <summary>
 /// Counts refer to original catalog rows and their projections, before Unity's own filtering.
@@ -64,6 +69,8 @@ public enum ShaderLabKeywordDisposition
     DifferentPrograms,
     UnprovenRouting,
     UnavailableProgram,
+    UnprovenGeometryInterface,
+    UnsupportedStageMask,
 }
 
 public delegate ShaderLabPassDirectives ShaderLabPassOptions(int subShaderIndex, int passIndex,

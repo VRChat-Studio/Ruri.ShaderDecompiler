@@ -5,6 +5,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using Ruri.ShaderTools.Unity.ShaderLab;
 
 namespace Ruri.ShaderTools;
 
@@ -164,6 +165,53 @@ public static class LegacyDx11GeometryInterfaceLinker
         return result;
     }
 
+    // Validate the actual final sources, without rerunning restoration, committing
+    // edits or trusting a potentially stale proof keyed only by blob index.
+    internal static bool ValidateForScoping(IEnumerable<LegacyDx11VariantRouting.GeometryFamily> families)
+    {
+        var cache = new Dictionary<(string Stage, string Body), Model>();
+        var result = new LegacyDx11GeometryInterfaceLinkResult();
+        try
+        {
+            foreach (var family in families)
+            {
+                var vertices = Read(family.Vertices, "Vertex");
+                var geometries = Read(family.Geometries, "Geometry");
+                var fragments = Read(family.Fragments, "Fragment");
+                foreach (var geometry in geometries)
+                    PlanConsumer(geometry, geometry.Input, vertices, false, false, result);
+                foreach (var fragment in fragments)
+                    PlanConsumer(fragment, fragment.Input, geometries, true, false, result);
+            }
+            return cache.Count != 0;
+        }
+        catch (Unsupported)
+        {
+            return false;
+        }
+
+        List<Model> Read(IEnumerable<UnitySerializedSubProgram> rows, string stage)
+        {
+            var models = new HashSet<Model>();
+            foreach (var row in rows)
+            {
+                if (!row.Success || row.SourceLanguage != "hlsl" || string.IsNullOrWhiteSpace(row.SourceCode))
+                    throw new Unsupported("MISSING_HLSL_SOURCE");
+                var key = (stage, row.SourceCode);
+                if (!cache.TryGetValue(key, out var model))
+                {
+                    // Parse validates the entry shape and the reachable stream
+                    // emission against the final source. Do not accept a lexical
+                    // Append in an unrelated helper or a constant-false branch.
+                    model = Parse(row, stage);
+                    cache.Add(key, model);
+                }
+                models.Add(model);
+            }
+            return models.ToList();
+        }
+    }
+
     private static bool SameVariantOrder(List<Model> left, List<Model> right)
         => left.Count == right.Count && left.Zip(right, (a, b) => a.Keywords.SetEquals(b.Keywords)).All(equal => equal);
 
@@ -300,11 +348,38 @@ public static class LegacyDx11GeometryInterfaceLinker
                 || Regex.IsMatch(model.Mask, @"\b(?:PointStream|LineStream)\s*<|\[\s*instance\s*\("))
                 throw new Unsupported("UNSUPPORTED_GEOMETRY_STREAM_TOPOLOGY");
             PlanPrimitiveIdInput(model, matches[0], allowPadding);
+            RequireReachableGeometryEmission(model.Mask, matches[0]);
         }
         else if (Regex.Matches(model.Mask, @"\bSPIRV_Cross_Output\s+main\(\s*SPIRV_Cross_Input\s+stage_input\s*\)\s*\{").Count != 1)
             throw new Unsupported("UNSUPPORTED_ENTRY_SHAPE: " + stage);
         foreach (Field field in Fields(model, model.Input).Where(f => f.System)) ValidateSystem(field, stage, true);
         return model;
+    }
+
+    private static void RequireReachableGeometryEmission(string source, Match entry)
+    {
+        // Mask() has already removed comments and string literals while retaining
+        // offsets. Restrict the proof to main's brace-matched body so an unused
+        // helper cannot manufacture an emission witness.
+        int open = entry.Index + entry.Length - 1;
+        int close = MatchingBrace(source, open);
+        string body = source[(open + 1)..close];
+        if (Regex.IsMatch(body, @"\b(?:if|while)\s*\(\s*(?:false\b|true\b|0+(?:\.0+)?(?:[fFuUlL]+)?\b|1+(?:\.0+)?(?:[fFuUlL]+)?\b|!\s*(?:true|false)\b)",
+                RegexOptions.CultureInvariant))
+            throw new Unsupported("UNPROVEN_GEOMETRY_EMISSION_CONSTANT_BRANCH");
+        if (!Regex.IsMatch(body, @"\bgeometry_stream\s*\.\s*Append\s*\(", RegexOptions.CultureInvariant))
+            throw new Unsupported("UNPROVEN_GEOMETRY_EMISSION");
+    }
+
+    private static int MatchingBrace(string source, int open)
+    {
+        int depth = 0;
+        for (int i = open; i < source.Length; i++)
+        {
+            if (source[i] == '{') depth++;
+            else if (source[i] == '}' && --depth == 0) return i;
+        }
+        throw new Unsupported("UNPROVEN_GEOMETRY_ENTRY_BRACES");
     }
 
     private static void PlanPrimitiveIdInput(Model model, Match entry, bool allowPadding)

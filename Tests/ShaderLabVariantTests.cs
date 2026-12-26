@@ -4,7 +4,7 @@ using static Ruri.ShaderTools.Unity.ShaderLab.ShaderLabKeywordDisposition;
 
 namespace Ruri.ShaderTools.Tests;
 
-public sealed class ShaderLabVariantTests
+public sealed partial class ShaderLabVariantTests
 {
     private const string Catalog = "// VRCRipper stages catalog";
 
@@ -740,7 +740,9 @@ public sealed class ShaderLabVariantTests
                 Assert.Equal(expected is null, projected is null);
                 var selected = ReadBranch(block, enabled);
                 Assert.Equal((projected ?? fallback).BlobIndex, selected);
-                Assert.Equal((expected ?? fallback).SourceCode, slot.SubPrograms.Single(p => p.BlobIndex == selected).SourceCode);
+                var row = slot.SubPrograms.Single(p => p.BlobIndex == selected);
+                Assert.Equal((expected ?? fallback).SourceCode, row.SourceCode);
+                Assert.Equal((expected ?? fallback).ParameterBlobIndex, row.ParameterBlobIndex);
             }
         }
     }

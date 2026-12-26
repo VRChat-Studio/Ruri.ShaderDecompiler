@@ -1,0 +1,446 @@
+using Ruri.ShaderTools.Unity.ShaderLab;
+using Xunit;
+using static Ruri.ShaderTools.Unity.ShaderLab.ShaderLabKeywordDisposition;
+
+namespace Ruri.ShaderTools.Tests;
+
+public sealed partial class ShaderLabVariantTests
+{
+    private static readonly ShaderLabVariantCostProfile EqualCosts = new(1, 1) { GeometryUnitCost = 1 };
+
+    // Deliberately distinct VG and GF semantics. A direct VS->FS comparison fails.
+    private const string VertexBody = """
+        struct SPIRV_Cross_Input { float4 p : POSITION; };
+        struct SPIRV_Cross_Output { float4 v : TEXCOORD0; };
+        SPIRV_Cross_Output main(SPIRV_Cross_Input stage_input)
+        {
+            SPIRV_Cross_Output o;
+            o.v = stage_input.p + VALUE;
+            return o;
+        }
+        """;
+    private const string GeometryBody = """
+        struct SPIRV_Cross_Input { float4 v : TEXCOORD0; };
+        struct SPIRV_Cross_Output
+        {
+            float4 data : TEXCOORD4;
+            float4 pos : SV_Position;
+        };
+        [maxvertexcount(3)]
+        void main(triangle SPIRV_Cross_Input stage_input[3], inout TriangleStream<SPIRV_Cross_Output> geometry_stream)
+        {
+            SPIRV_Cross_Output o;
+            for (int i = 0; i < 3; i++)
+            {
+                o.pos = stage_input[i].v;
+                o.data = o.pos + VALUE;
+                geometry_stream.Append(o);
+            }
+            geometry_stream.RestartStrip();
+        }
+        """;
+    private const string FragmentBody = """
+        struct SPIRV_Cross_Input { float4 data : TEXCOORD4; };
+        struct SPIRV_Cross_Output { float4 color : SV_Target0; };
+        SPIRV_Cross_Output main(SPIRV_Cross_Input stage_input)
+        {
+            SPIRV_Cross_Output o;
+            o.color = stage_input.data + VALUE;
+            return o;
+        }
+        """;
+
+    private static UnityShaderMetadata GeometryFixture(string[] names, int[] shared,
+        int v = 0, int g = 0, int f = 0, int[]? vertices = null, int[]? geometries = null, int[]? fragments = null)
+    {
+        UnitySerializedProgram Slot(string body, int affected, int[]? masks) => new()
+        {
+            SubPrograms = (masks ?? shared).Select((mask, index) => new UnitySerializedSubProgram
+            {
+                BlobIndex = (uint)index, ParameterBlobIndex = (uint)(mask & affected), Success = true,
+                KeywordIndices = Enumerable.Range(0, names.Length).Where(i => (mask & (1 << i)) != 0)
+                    .Select(i => (ushort)i).ToList(),
+                SourceCode = body.Replace("VALUE", $"{mask & affected}.0"),
+            }).ToList(),
+        };
+        var pass = new UnitySerializedPass
+        {
+            ProgVertex = Slot(VertexBody, v, vertices),
+            ProgGeometry = Slot(GeometryBody, g, geometries),
+            ProgFragment = Slot(FragmentBody, f, fragments),
+        };
+        return new() { ParsedForm = new()
+        {
+            Name = "Geometry", KeywordNames = [.. names], SubShaders = [new() { Passes = [pass] }],
+        } };
+    }
+
+    [Fact]
+    public void PipelineOrderIsIndependentOfSlotBitsAndSplitSourceIsUntouched()
+    {
+        int[] masks = [7, 5, 6, 4, 3, 1, 2, 0];
+        var shader = GeometryFixture(["VS_KEY", "GS_KEY", "PS_KEY"], masks, 1, 2, 4);
+        var stats = new List<ShaderLabStageStatistics>();
+        string source = Write(shader, stats);
+        Assert.Equal(["Vertex", "Geometry", "Fragment"], stats.Select(s => s.Stage));
+        Assert.Equal([2, 2, 2], stats.Select(s => s.ProjectedVariants));
+        Assert.Equal(["#pragma multi_compile_vertex _ VS_KEY", "#pragma multi_compile_geometry _ GS_KEY",
+            "#pragma multi_compile_fragment _ PS_KEY"], Pragmas(source));
+        AssertRoutes(shader, source, masks);
+
+        ShaderLabDocument Split(ShaderLabKeywordLayout layout) =>
+            ShaderLabWriter.WriteSplit(shader, "parts", (_, _, _, _, _) => new([Catalog], layout));
+        var before = Split(ShaderLabKeywordLayout.Independent);
+        var after = Split(ShaderLabKeywordLayout.CacheStageGroups);
+        Assert.Equal(Pragmas(before.ShaderText), Pragmas(after.ShaderText, false));
+        Assert.Equal(before.ShaderText.Split("// Stage: Vertex").Last(), after.ShaderText.Split("// Stage: Vertex").Last());
+        Assert.Contains(Catalog, after.ShaderText);
+        Assert.Equal(24, after.VariantFiles.Count);
+        foreach (var (name, body) in before.VariantFiles) Assert.Equal(body, after.VariantFiles[name]);
+    }
+
+    [Theory]
+    [InlineData(0, 1, 1)]
+    [InlineData(1, 0, 1)]
+    [InlineData(1, 1, 0)]
+    public void TwoRequiredStagesRetainOneGlobalDeclaration(int v, int g, int f)
+    {
+        var shader = GeometryFixture(["KEY"], [0, 1], v, g, f);
+        var stats = new List<ShaderLabStageStatistics>();
+        string source = Write(shader, stats);
+        Assert.Equal(["#pragma multi_compile _ KEY"], Pragmas(source));
+        Assert.All(stats, s => Assert.Equal(2, s.ProjectedVariants));
+        Assert.Single(stats, s => s.Decisions.Single().Disposition == UnsupportedStageMask);
+        AssertRoutes(shader, source, [0, 1]);
+    }
+
+    [Theory]
+    [InlineData("Vertex")]
+    [InlineData("Geometry")]
+    [InlineData("Fragment")]
+    public void PairOnlySharedKeywordBlocksEntireProjection(string missing)
+    {
+        var shader = GeometryFixture(["COMMON", "PAIR"], [0, 1, 2, 3], f: 1);
+        Pass(shader).GetProgramSlot(missing)!.SubPrograms.RemoveRange(2, 2);
+        AssertSkipped(shader, UnprovenRouting);
+        AssertRoutes(shader, Write(shader), [0, 1, 2, 3]);
+    }
+
+    [Theory]
+    [InlineData("empty-stream")]
+    [InlineData("return-only")]
+    [InlineData("unused-helper")]
+    [InlineData("constant-false")]
+    [InlineData("flat")]
+    [InlineData("centroid")]
+    [InlineData("sample")]
+    [InlineData("noperspective")]
+    [InlineData("type")]
+    [InlineData("topology")]
+    [InlineData("max")]
+    [InlineData("instance")]
+    [InlineData("position")]
+    [InlineData("unlinked")]
+    public void RejectsUnprovenGeometryWithoutRepairingInputs(string problem)
+    {
+        var shader = GeometryFixture(["KEY"], [0, 1], v: 1);
+        var pass = Pass(shader);
+        var gs = pass.ProgGeometry!.SubPrograms[1];
+        var ps = pass.ProgFragment!.SubPrograms[1];
+        switch (problem)
+        {
+            case "empty-stream": gs.SourceCode = gs.SourceCode!.Replace("geometry_stream.Append(o);", "/* geometry_stream.Append(o); */"); break;
+            case "return-only": gs.SourceCode = """
+                struct SPIRV_Cross_Input { float4 v : TEXCOORD0; };
+                [maxvertexcount(3)]
+                void main(triangle SPIRV_Cross_Input stage_input[3]) { return; }
+                """; break;
+            case "unused-helper": gs.SourceCode = """
+                struct SPIRV_Cross_Input { float4 v : TEXCOORD0; };
+                struct SPIRV_Cross_Output
+                {
+                    float4 data : TEXCOORD4;
+                    float4 pos : SV_Position;
+                };
+                void EmitUnused(inout TriangleStream<SPIRV_Cross_Output> geometry_stream, SPIRV_Cross_Output value)
+                {
+                    geometry_stream.Append(value);
+                }
+                [maxvertexcount(3)]
+                void main(triangle SPIRV_Cross_Input stage_input[3], inout TriangleStream<SPIRV_Cross_Output> geometry_stream)
+                {
+                }
+                """; break;
+            case "constant-false": gs.SourceCode = gs.SourceCode!.Replace(
+                "geometry_stream.Append(o);", "if (false) { geometry_stream.Append(o); }"); break;
+            case "type": gs.SourceCode = gs.SourceCode!.Replace("float4 v", "float2 v"); break;
+            case "topology": gs.SourceCode = gs.SourceCode!.Replace("TriangleStream", "PointStream"); break;
+            case "max": gs.SourceCode = gs.SourceCode!.Replace("count(3)", "count(0)"); break;
+            case "instance": gs.SourceCode = "[instance(2)]\n" + gs.SourceCode; break;
+            case "position": gs.SourceCode = gs.SourceCode!.Replace("SV_Position", "TEXCOORD6"); break;
+            case "unlinked": gs.SourceCode = gs.SourceCode!.Replace("float4 data", "float padding : TEXCOORD1;\nfloat4 data"); break;
+            default: ps.SourceCode = ps.SourceCode!.Replace("float4 data", (problem == "flat" ? "nointerpolation" : problem) + " float4 data"); break;
+        }
+        string? before = gs.SourceCode;
+        AssertSkipped(shader, UnprovenGeometryInterface);
+        Assert.Equal(before, gs.SourceCode);
+    }
+
+    private static void AssertSkipped(UnityShaderMetadata shader, ShaderLabKeywordDisposition reason)
+    {
+        var stats = new List<ShaderLabStageStatistics>();
+        string source = Write(shader, stats);
+        Assert.Equal(Pragmas(Write(shader, layout: ShaderLabKeywordLayout.CacheGroups)), Pragmas(source));
+        Assert.Equal(3, stats.Count);
+        Assert.All(stats, s =>
+        {
+            Assert.Equal(s.OriginalVariants, s.ProjectedVariants);
+            Assert.Equal(s.OriginalPragmaVariants, s.ProjectedPragmaVariants);
+            Assert.Null(s.EstimatedCompileCost);
+            Assert.NotEmpty(s.Decisions);
+            Assert.All(s.Decisions, d => Assert.Equal(reason, d.Disposition));
+        });
+    }
+
+    [Fact]
+    public void OnlyFinalLinkedInterfacesCanBeScopedAndProofCannotGoStale()
+    {
+        var shader = GeometryFixture(["KEY"], [0, 1], g: 1);
+        var pass = Pass(shader);
+        foreach (var ps in pass.ProgFragment!.SubPrograms)
+            ps.SourceCode = ps.SourceCode!.Replace("float4 data", "nointerpolation float4 data");
+        AssertSkipped(shader, UnprovenGeometryInterface);
+        var link = LegacyDx11InterfaceLinker.Link(pass);
+        Assert.True(link.Success, link.Diagnostic);
+        Assert.Equal(2, link.GeometryChain!.PropagatedFlatFields);
+        Assert.Equal(["#pragma multi_compile_geometry _ KEY"], Pragmas(Write(shader)));
+        var row = pass.ProgGeometry!.SubPrograms[1];
+        row.SourceCode = row.SourceCode!.Replace("nointerpolation", "centroid");
+        AssertSkipped(shader, UnprovenGeometryInterface);
+    }
+
+    [Theory]
+    [InlineData("local")]
+    [InlineData("family")]
+    [InlineData("fallback")]
+    [InlineData("duplicate")]
+    [InlineData("index")]
+    public void RouteProofRequiresAllThreeDefaultsAndCompleteNonDefaultLocalProducts(string problem)
+    {
+        var shader = GeometryFixture(["KEY", "MODE", "LOCAL"], [1, 3], f: 2, geometries: [1, 3, 5, 7]);
+        var gs = Pass(shader).ProgGeometry!.SubPrograms;
+        switch (problem)
+        {
+            case "local": gs.RemoveAt(3); break;
+            case "family": Pass(shader).ProgFragment!.SubPrograms.Add(new() { KeywordIndices = [1] }); break;
+            case "fallback": gs.Reverse(); break;
+            case "duplicate": gs.Add(gs[0]); break;
+            case "index": gs[0].KeywordIndices.Add(0); break;
+        }
+        AssertSkipped(shader, UnprovenRouting);
+    }
+
+    [Fact]
+    public void GeometryOnlyLocalGroupIsScopedOnlyAfterProofAndMacroCheck()
+    {
+        var shader = GeometryFixture(["KEY", "LEFT", "RIGHT"], [0, 1], f: 1, geometries: [0, 1, 2, 3, 4, 5]);
+        var stats = new List<ShaderLabStageStatistics>();
+        string source = Write(shader, stats);
+        Assert.Equal(["#pragma multi_compile_fragment _ KEY", "#pragma multi_compile_geometry _ LEFT RIGHT"], Pragmas(source));
+        Assert.Equal([6L, 6L, 6L], stats.Select(s => s.OriginalPragmaVariants!.Value));
+        Assert.Equal([1L, 3L, 2L], stats.Select(s => s.ProjectedPragmaVariants!.Value));
+        AssertRoutes(shader, source, [0, 1, 2, 3, 4, 5]);
+        Pass(shader).ProgVertex!.SubPrograms[0].SourceCode += "\nstatic int x = LEFT;";
+        AssertSkipped(shader, MacroDependency);
+    }
+
+    [Theory]
+    [InlineData("STEREO_INSTANCING_ON")]
+    [InlineData("UNITY_SINGLE_PASS_STEREO")]
+    [InlineData("STEREO_MULTIVIEW_ON")]
+    [InlineData("INSTANCING_ON")]
+    [InlineData("XR_VIEW")]
+    [InlineData("VR_VIEW")]
+    public void ProtectedGeometryGroupsRemainBoundGlobally(string name)
+    {
+        var shader = GeometryFixture([name, "OTHER"], [0, 1, 2, 3], v: 2);
+        string source = Write(shader);
+        Assert.Equal(["#pragma multi_compile _ " + name, "#pragma multi_compile_vertex _ OTHER"], Pragmas(source));
+        AssertRoutes(shader, source, [0, 1, 2, 3]);
+    }
+
+    [Theory]
+    [InlineData("__LINE__")]
+    [InlineData("__FILE__")]
+    [InlineData("#define LOCAL KEY")]
+    [InlineData("static int x = KEY;")]
+    [InlineData("\\")]
+    public void GeometryMacroDependenciesBlockUnsafeRemoval(string prefix)
+    {
+        var shader = GeometryFixture(["KEY"], [0, 1], v: 1);
+        foreach (var row in Pass(shader).ProgGeometry!.SubPrograms) row.SourceCode = prefix + "\n" + row.SourceCode;
+        Assert.Equal(["#pragma multi_compile _ KEY"], Pragmas(Write(shader)));
+    }
+
+    [Fact]
+    public void OnlyThreePlainCacheStagesCanOptIn()
+    {
+        var shader = GeometryFixture(["KEY"], [0, 1], g: 1);
+        const string global = "#pragma multi_compile _ KEY";
+        Assert.Equal([global], Pragmas(Write(shader, layout: ShaderLabKeywordLayout.CacheGroups)));
+        Assert.Equal([global], Pragmas(Write(shader, annotation: "// catalog\n#define KEY 1")));
+        foreach (string other in new[] { "Hull", "Domain", "Compute", "RayTracing" })
+        {
+            var withExtra = GeometryFixture(["KEY"], [0, 1], g: 1);
+            var pass = Pass(withExtra);
+            pass.SetProgramSlot(other, pass.ProgVertex!);
+            Assert.Equal([global], Pragmas(Write(withExtra)));
+        }
+        Pass(shader).ProgGeometry = new();
+        Assert.Equal([global], Pragmas(Write(shader)));
+    }
+
+    [Fact]
+    public void UnavailableGeometryProgramAndMacroAliasesFailClosed()
+    {
+        var shader = GeometryFixture(["KEY"], [0, 1], v: 1);
+        Pass(shader).ProgGeometry!.SubPrograms[0].Success = false;
+        AssertSkipped(shader, UnavailableProgram);
+        var alias = GeometryFixture(["SAME", "SAME"], [0, 1, 2, 3], v: 1);
+        Assert.Equal(["#pragma multi_compile _ SAME"], Pragmas(Write(alias)));
+    }
+
+    [Fact]
+    public void EveryLocalProducerMustMatchEveryConsumerInTheSharedFamily()
+    {
+        var shader = GeometryFixture(["KEY", "LOCAL"], [0, 1], f: 1, vertices: [0, 1, 2, 3]);
+        var row = Pass(shader).ProgVertex!.SubPrograms[3];
+        row.SourceCode = row.SourceCode!.Replace("float4 v", "float2 v");
+        var stats = new List<ShaderLabStageStatistics>();
+        string source = Write(shader, stats);
+        Assert.All(stats, s => Assert.Equal(UnprovenGeometryInterface, s.Decisions.Single().Disposition));
+        Assert.Equal(["#pragma multi_compile _ KEY", "#pragma multi_compile_vertex _ LOCAL"], Pragmas(source));
+    }
+
+    [Fact]
+    public void ProtectedGeometryLocalMacroCannotLoseVisibilityOnOtherStages()
+    {
+        var shader = GeometryFixture(["KEY", "STEREO_INSTANCING_ON"], [0, 1], v: 1, geometries: [0, 1, 2, 3]);
+        AssertSkipped(shader, ProtectedKeyword);
+    }
+
+    [Theory]
+    [InlineData("blob")]
+    [InlineData("tier")]
+    [InlineData("requirements")]
+    [InlineData("type")]
+    [InlineData("layout")]
+    [InlineData("extension")]
+    public void GeometryProgramIdentityIncludesMetadata(string field)
+    {
+        var shader = GeometryFixture(["KEY"], [0, 1], f: 1);
+        var gs = Pass(shader).ProgGeometry!.SubPrograms[1];
+        switch (field)
+        {
+            case "blob": gs.ParameterBlobIndex = 10; break;
+            case "tier": gs.ShaderHardwareTier++; break;
+            case "requirements": gs.ShaderRequirements++; break;
+            case "type": gs.GpuProgramType++; break;
+            case "layout": gs.Parameters.TextureParameters.Add(new() { Name = "extra" }); break;
+            case "extension": gs.SourceFileExtension = ".hlsli"; break;
+        }
+        var stats = new List<ShaderLabStageStatistics>();
+        Assert.Equal(["#pragma multi_compile _ KEY"], Pragmas(Write(shader, stats)));
+        Assert.Equal(DifferentPrograms, stats[1].Decisions.Single().Disposition);
+    }
+
+    [Fact]
+    public void JointOffMustExistEvenWhenIndividualRowCountsDivide()
+    {
+        // A and B do co-occur, but the A+B+MODE bucket lacks its joint off row.
+        int[] masks = [0, 1, 2, 3, 5, 6, 7, 8];
+        var shader = GeometryFixture(["A", "B", "MODE", "OTHER"], masks);
+        var stats = new List<ShaderLabStageStatistics>();
+        string source = Write(shader, stats);
+        Assert.All(stats, s => Assert.Equal(8, s.ProjectedVariants));
+        AssertRoutes(shader, source, Enumerable.Range(0, 12));
+    }
+
+    [Fact]
+    public void MeasuredGeometryRetentionAffectsBindingAndInvalidProfilesFallBackTogether()
+    {
+        var shader = GeometryFixture(["KEY"], [0, 1]);
+        var stats = new List<ShaderLabStageStatistics>();
+        var profile = EqualCosts with { GeometryUnitCost = 2, GeometryRetention = .125 };
+        Assert.Equal(["#pragma multi_compile_geometry _ KEY"], Pragmas(Write(shader, stats, profile: profile)));
+        Assert.Equal([1d, .5, 1d], stats.Select(s => s.EstimatedCompileCost!.Value));
+        foreach (var invalid in new[] { profile with { GeometryRetention = 0 }, profile with { GeometryRetention = 1.1 },
+            profile with { GeometryUnitCost = double.NaN }, profile with { VertexUnitCost = double.PositiveInfinity },
+            profile with { GeometryUnitCost = null } })
+            Assert.Equal(Write(shader), Write(shader, profile: invalid));
+    }
+
+    // Compact synthetic catalogs reproduce the real fur passes' legal keyword
+    // products and gaps without requiring any shader assets on the test machine.
+    [Theory]
+    [InlineData("FORWARD_FUR")]
+    [InlineData("FORWARD_FUR_PRE")]
+    public void ForwardFurKeepsStereoAndDirectionalAndBindsBothEquivalentToggles(string name)
+    {
+        string[] names = ["DIRECTIONAL", "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO",
+            "LIGHTPROBE_SH", "SHADOWS_SCREEN", "VERTEXLIGHT_ON", "FOG_LINEAR", "FOG_EXP", "FOG_EXP2"];
+        int[] shared = [.. from lights in new[] { 0, 8, 16, 24 } from eyes in new[] { 0, 2, 4 } select 1 | lights | eyes];
+        int[] vertices = [.. from fog in new[] { 0, 64, 128, 256 } from light in new[] { 0, 32 }
+                           from mask in shared select mask | fog | light];
+        var shader = GeometryFixture(names, shared, 6 | 32 | 64 | 128 | 256, 6, 6, vertices);
+        Pass(shader).Name = name;
+        var stats = new List<ShaderLabStageStatistics>();
+        string source = Write(shader, stats, profile: EqualCosts);
+        Assert.Equal([96, 12, 12], stats.Select(s => s.OriginalVariants));
+        Assert.Equal([24, 6, 6], stats.Select(s => s.ProjectedVariants));
+        Assert.Equal([192L, 24L, 24L], stats.Select(s => s.OriginalPragmaVariants!.Value));
+        Assert.Equal([48L, 12L, 12L], stats.Select(s => s.ProjectedPragmaVariants!.Value));
+        Assert.Equal(["#pragma multi_compile _ DIRECTIONAL",
+            "#pragma multi_compile _ STEREO_INSTANCING_ON UNITY_SINGLE_PASS_STEREO",
+            "#pragma multi_compile_geometry _ LIGHTPROBE_SH", "#pragma multi_compile_fragment _ SHADOWS_SCREEN",
+            "#pragma multi_compile_vertex _ VERTEXLIGHT_ON", "#pragma multi_compile_vertex _ FOG_LINEAR FOG_EXP FOG_EXP2"],
+            Pragmas(source));
+        AssertRoutes(shader, source, vertices.Concat(vertices.Select(m => m - 1)));
+        var weighted = new List<ShaderLabStageStatistics>();
+        Write(shader, weighted, profile: new(1, 8) { GeometryUnitCost = 8 });
+        Assert.Equal([48, 6, 3], weighted.Select(s => s.ProjectedVariants));
+    }
+
+    [Theory]
+    [InlineData("FORWARD_ADD_FUR", false)]
+    [InlineData("FORWARD_ADD_FUR", true)]
+    [InlineData("FORWARD_ADD_FUR_PRE", true)]
+    [InlineData("FUWA_WORLD_LIGHT_FUR", true)]
+    public void SparseAdditionalLightsKeepCatchAllAndOnlyWorldFogCanShrink(string name, bool fog)
+    {
+        string[] lights = ["POINT", "DIRECTIONAL", "SPOT", "POINT_COOKIE", "DIRECTIONAL_COOKIE",
+            "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "SHADOWS_DEPTH", "SHADOWS_SCREEN",
+            "SHADOWS_CUBE", "SHADOWS_SOFT"];
+        string[] names = fog ? [.. lights, "FOG_LINEAR", "FOG_EXP", "FOG_EXP2"] : lights;
+        int[] eyes = [0, 32, 64];
+        int[] modes = fog ? [0, 2048, 4096, 8192] : [0];
+        int[] combos = [1, 2, 4, 8, 16, 1 | 512, 1 | 512 | 1024, 8 | 512, 8 | 512 | 1024,
+            4 | 128, 4 | 128 | 1024, 2 | 256, 16 | 256];
+        int[] shared = [.. from combo in combos from eye in eyes select combo | eye];
+        int[] vertices = [.. from mode in modes from mask in shared select mode | mask];
+        bool world = name == "FUWA_WORLD_LIGHT_FUR";
+        var shader = GeometryFixture(names, world ? vertices : shared, 96 | 14336, 96, 2047, vertices);
+        Pass(shader).Name = name;
+        var stats = new List<ShaderLabStageStatistics>();
+        string source = Write(shader, stats);
+        Assert.Equal([vertices.Length, 39, 39], stats.Select(s => s.ProjectedVariants));
+        if (world) Assert.Equal([156, 156, 156], stats.Select(s => s.OriginalVariants));
+        else Assert.All(stats, s => Assert.Equal(s.OriginalVariants, s.ProjectedVariants));
+        Assert.Contains("#pragma multi_compile _ SHADOWS_SOFT", Pragmas(source));
+        if (fog) Assert.Contains("#pragma multi_compile_vertex _ FOG_LINEAR FOG_EXP FOG_EXP2", Pragmas(source));
+        // Include missing combinations such as DIRECTIONAL + SOFT + stereo.
+        AssertRoutes(shader, source, from mode in modes from eye in eyes from light in new[] { 0, 1, 2, 4, 8, 16 }
+            from shadow in new[] { 0, 128, 256, 512 } from soft in new[] { 0, 1024 }
+            select mode | eye | light | shadow | soft);
+    }
+}

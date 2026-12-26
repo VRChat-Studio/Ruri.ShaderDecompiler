@@ -55,13 +55,34 @@ public static class LegacyDx11VariantRouting
     internal static IEnumerable<IGrouping<string, UnitySerializedSubProgram>>? ProveFamilies(
         List<string> names, StageRoute vertex, StageRoute fragment,
         IEnumerable<int>? vertexLocalGroupSizes = null, IEnumerable<int>? fragmentLocalGroupSizes = null)
-    {
-        if (vertex.Groups.Any(group => group.Count() != 1) || fragment.Groups.Any(group => group.Count() != 1))
-            return null;
+        => ProveRoutes(names, [(vertex, vertexLocalGroupSizes), (fragment, fragmentLocalGroupSizes)])?
+            .SelectMany(lookup => lookup);
 
+    internal sealed record GeometryFamily(IEnumerable<UnitySerializedSubProgram> Vertices,
+        IEnumerable<UnitySerializedSubProgram> Geometries, IEnumerable<UnitySerializedSubProgram> Fragments);
+
+    // Pipeline order, independent of the slot bits. With no pair-only keywords,
+    // every row in one family has every row of both other stages as a partner.
+    internal static IEnumerable<GeometryFamily>? ProveGeometryFamilies(List<string> names,
+        StageRoute vertex, StageRoute geometry, StageRoute fragment,
+        IEnumerable<int>? vertexLocalGroupSizes = null, IEnumerable<int>? geometryLocalGroupSizes = null,
+        IEnumerable<int>? fragmentLocalGroupSizes = null)
+    {
+        var families = ProveRoutes(names, [(vertex, vertexLocalGroupSizes), (geometry, geometryLocalGroupSizes),
+            (fragment, fragmentLocalGroupSizes)]);
+        return families?[0].Select(v => new GeometryFamily(v, families[1][v.Key], families[2][v.Key]));
+    }
+
+    private static ILookup<string, UnitySerializedSubProgram>[]? ProveRoutes(List<string> names,
+        (StageRoute Route, IEnumerable<int>? LocalSizes)[] stages)
+    {
+        var shared = new HashSet<ushort>();
         var macros = new HashSet<string>(StringComparer.Ordinal);
-        foreach (ushort index in vertex.Keywords.Union(fragment.Keywords))
+        foreach (var usage in stages.SelectMany(s => s.Route.Keywords).GroupBy(index => index))
         {
+            ushort index = usage.Key;
+            if (usage.Count() == stages.Length) shared.Add(index);
+            else if (usage.Count() != 1) return null;
             if (index >= names.Count || String.IsNullOrWhiteSpace(names[index]))
                 return null;
             string symbol = KeywordSymbols.ToSymbol(names, index);
@@ -69,26 +90,28 @@ public static class LegacyDx11VariantRouting
                 return null;
         }
 
-        var shared = vertex.Keywords.Intersect(fragment.Keywords).ToHashSet();
         string Projection(UnitySerializedSubProgram program)
             => string.Join(",", program.KeywordIndices.Where(shared.Contains).OrderBy(index => index));
-        string defaultProjection = Projection(vertex.Groups[vertex.DefaultIndex].First());
-        if (Projection(fragment.Groups[fragment.DefaultIndex].First()) != defaultProjection)
-            return null;
-
-        var vertexFamilies = vertex.Groups.Select(group => group.First()).ToLookup(Projection, StringComparer.Ordinal);
-        var fragmentFamilies = fragment.Groups.Select(group => group.First()).ToLookup(Projection, StringComparer.Ordinal);
-        if (vertexFamilies.Count != fragmentFamilies.Count || vertexFamilies.Any(family => !fragmentFamilies.Contains(family.Key)))
-            return null;
-
-        // A non-default projection must select an explicit branch for every local assignment.
-        // Missing shared projections and missing local assignments of the default projection fall back together.
-        if (!HasCompleteNonDefaultFamilies(vertexFamilies, defaultProjection,
-                vertex.Keywords.Count - shared.Count, vertexLocalGroupSizes)
-            || !HasCompleteNonDefaultFamilies(fragmentFamilies, defaultProjection,
-                fragment.Keywords.Count - shared.Count, fragmentLocalGroupSizes))
-            return null;
-        return vertexFamilies.Concat(fragmentFamilies);
+        string? fallback = null;
+        var result = new ILookup<string, UnitySerializedSubProgram>[stages.Length];
+        for (int i = 0; i < stages.Length; i++)
+        {
+            var (route, localSizes) = stages[i];
+            if (route.Groups.Count == 0 || route.Groups.Any(group => group.Count() != 1
+                || group.First().KeywordIndices.Distinct().Count() != group.First().KeywordIndices.Count))
+                return null;
+            string key = Projection(route.Groups[route.DefaultIndex].First());
+            fallback ??= key;
+            var families = route.Groups.Select(group => group.First()).ToLookup(Projection, StringComparer.Ordinal);
+            // Missing projections must fall back together. Only the default family
+            // may lack local assignments, which still select that same family.
+            if (key != fallback || (i > 0 && (families.Count != result[0].Count
+                    || families.Any(family => !result[0].Contains(family.Key))))
+                || !HasCompleteNonDefaultFamilies(families, fallback, route.Keywords.Count - shared.Count, localSizes))
+                return null;
+            result[i] = families;
+        }
+        return result;
     }
 
     private static bool HasCompleteNonDefaultFamilies(ILookup<string, UnitySerializedSubProgram> families,

@@ -22,21 +22,26 @@
 
 ## D3D11 变体编译成本
 
-使用 `ShaderLabKeywordLayout.CacheStageGroups` 时，只有通过覆盖与程序等价检查的双阶段关键字组才参与分配。默认按每行 HLSL 正文平均长度的 Fragment / Vertex 比值估算相对成本，范围为 4 到 8。调用方可以在 `ShaderLabPassOptions` 回调中按 Pass 提供实测数据。
+使用 `ShaderLabKeywordLayout.CacheStageGroups` 时，VS → FS 和 VS → GS → FS 可按阶段缩小共享关键字的作用范围。只有通过路由、覆盖与程序等价检查的组才参与分配。默认以各阶段 HLSL 正文平均长度与 Vertex 的比值估算相对成本，Fragment 限于 4 到 8，Geometry 限于 1 到 8。调用方可以在 `ShaderLabPassOptions` 回调中按 Pass 提供实测数据。
 
 ```csharp
 var directives = new ShaderLabPassDirectives(annotations, ShaderLabKeywordLayout.CacheStageGroups)
 {
     VariantCostProfile = new ShaderLabVariantCostProfile(
-        VertexUnitCost: 1, FragmentUnitCost: 7, VertexRetention: 0.25, FragmentRetention: 1),
+        VertexUnitCost: 1, FragmentUnitCost: 7, VertexRetention: 0.25, FragmentRetention: 1)
+        { GeometryUnitCost = 5, GeometryRetention = 1 },
     ReportStageStatistics = stats => Console.WriteLine(
         $"{stats.Stage}  {stats.ProjectedVariants} rows  {stats.EstimatedCompileCost} cost")
 };
 ```
 
-两个阶段使用相同的单条编译耗时单位。保留比例取过滤后变体数除以对应的过滤前行数，默认均为 1。缓存命中也算保留。配置无效时整组回退到默认估算。优化器最小化两阶段的「投影行数 × 保留比例 × 单条成本」之和。同成本时优先减少 Fragment 行数。
+各阶段使用相同的单条编译耗时单位。保留比例取过滤后变体数除以对应的过滤前行数，默认均为 1。缓存命中也算保留。配置无效或三阶段缺少 Geometry 成本时整个 Pass 回退到默认估算。双阶段忽略 Geometry 配置。优化器按可达的状态数乘积做动态规划，最小化各阶段的「投影行数 × 保留比例 × 单条成本」之和。同成本时优先减少 Fragment 行数，再减少 Geometry 行数。
 
-相对旧版权重 4 的分配结果，每个 Pass 的 Vertex 投影行数最多翻倍，且最多增加 128 行。`OriginalVariants` 和 `ProjectedVariants` 始终按 Unity 过滤前的 catalog 行数统计。`OriginalPragmaVariants` 和 `ProjectedPragmaVariants` 记录 D3D11 声明的理论组合数。`EstimatedCompileCost` 使用配置的单位，缺少有效配置时以一次 Vertex 编译为单位。
+双阶段预算沿用旧版权重 4 的分配结果，三阶段以 VS、GS、FS 固定权重 1、4、4 的最优分配为基准。相对基准，每个 Pass 的 Vertex 投影行数最多翻倍，且最多增加 128 行。`OriginalVariants` 和 `ProjectedVariants` 始终按 Unity 过滤前的 catalog 行数统计。`OriginalPragmaVariants` 和 `ProjectedPragmaVariants` 记录 D3D11 声明的理论组合数。`EstimatedCompileCost` 使用配置的单位，缺少有效配置时以一次 Vertex 编译为单位。
+
+三阶段只处理全阶段共享组和单阶段局部组。必须证明三个阶段的默认分支和共享投影一致，每个非默认投影覆盖全部局部组合，并在最终源码上验证两条接口。仅支持链接器识别的三角形单流输出。含返回即结束的 GS、接口冲突、仅两阶段共享的关键字或未证明的路由时保留原声明。Stereo 等受保护的共享组不缩小范围。需要两个阶段的组保留一条全阶段声明，三阶段均等价的组仍绑定到一个阶段。分支、目录及独立源文件保持不变。
+
+例如，毛发 `FORWARD_FUR` 的两个等价开关可在三阶段等成本时将 96 / 12 / 12 行投影为 24 / 6 / 6。若 VS、GS、FS 成本为 1、8、8，同成本下优先减少 Fragment 行数，结果为 48 / 6 / 3。两者均为目录投影，实际编译量还取决于 Unity 的过滤和缓存。
 
 ## 批量反编译与回归
 

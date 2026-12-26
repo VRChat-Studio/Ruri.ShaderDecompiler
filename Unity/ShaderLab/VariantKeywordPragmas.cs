@@ -54,26 +54,32 @@ internal static class VariantKeywordPragmas
                 group.Keywords.Add(keyword);
         }
 
+        // The mask uses slot order, not pipeline order. An empty declared slot
+        // still emits a stage pragma and cannot establish a complete chain.
         bool scopeStages = layout == ShaderLabKeywordLayout.CacheStageGroups
-            && stages.Any(slot => slot.Stage == "Vertex") && stages.Any(slot => slot.Stage == "Fragment")
-            && stages.All(slot => slot.Stage is "Vertex" or "Fragment" or "Geometry");
+            && stages.Length == pass.EnumerateProgramSlots().Count()
+            && (stages.Select(s => s.Stage).ToArray() is ["Vertex", "Fragment"] or ["Vertex", "Fragment", "Geometry"]);
         // Freeze the original groups first. Re-grouping after projection could turn
         // two independent dimensions into one mutually exclusive declaration.
-        if (scopeStages && stages.Length == 2 && commentsOnly && directives is not null
-            && groups.Any(group => group.StageMask == VariantEquivalenceAnalyzer.Shared))
-            VariantEquivalenceAnalyzer.ScopeSharedGroups(pass, names, groups, directives);
+        bool geometryScoped = false;
+        if (scopeStages && commentsOnly && directives is not null)
+        {
+            if (stages.Length == 2 && groups.Any(group => group.StageMask == VariantEquivalenceAnalyzer.Shared))
+                VariantEquivalenceAnalyzer.ScopeSharedGroups(pass, names, groups, directives);
+            else if (stages.Length == 3 && groups.Any(group => group.StageMask is
+                VariantEquivalenceAnalyzer.VGF or VariantEquivalenceAnalyzer.Geometry))
+                geometryScoped = VariantEquivalenceAnalyzer.ScopeSharedGroups(pass, names, groups, directives);
+        }
 
         var restored = groups.Select(group =>
         {
-            string suffix = string.Empty;
-            if (scopeStages)
+            string suffix = !scopeStages ? "" : group.StageMask switch
             {
-                for (int stageIndex = 0; stageIndex < stages.Length; stageIndex++)
-                {
-                    if (group.StageMask == (1 << stageIndex) && stages[stageIndex].Stage is "Vertex" or "Fragment")
-                        suffix = "_" + stages[stageIndex].Stage.ToLowerInvariant();
-                }
-            }
+                VariantEquivalenceAnalyzer.Vertex => "_vertex",
+                VariantEquivalenceAnalyzer.Fragment => "_fragment",
+                VariantEquivalenceAnalyzer.Geometry when geometryScoped => "_geometry",
+                _ => "",
+            };
             return $"#pragma multi_compile{suffix} _ {string.Join(' ', group.Keywords)}";
         }).ToArray();
         if (restored.SequenceEqual(independent))
