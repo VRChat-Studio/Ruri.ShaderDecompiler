@@ -170,6 +170,28 @@ public sealed partial class ShaderLabVariantTests
         Assert.Equal(Write(shader), source);
     }
 
+    [Theory]
+    [InlineData(ShaderLabKeywordLayout.Independent)]
+    [InlineData(ShaderLabKeywordLayout.CacheGroups)]
+    [InlineData(ShaderLabKeywordLayout.CacheStageGroups)]
+    public void ReferencedNullNameFallsBackToGlobalDeclarations(ShaderLabKeywordLayout layout)
+    {
+        var shader = Fixture(["A", null!], [0, 1, 2], m => m, _ => 0);
+        shader.ParsedForm.KeywordFlags = [1, 1];
+        var reported = new List<string>();
+        string source = Write(shader, layout: layout, reportScope: (name, flags, decision) =>
+        {
+            Assert.Null(flags);
+            Assert.Equal(ShaderLabKeywordScopeDecision.InvalidName, decision);
+            reported.Add(name);
+        });
+
+        Assert.Equal(["A", "KEYWORD_1"], reported);
+        Assert.Equal(["#pragma multi_compile _ A", "#pragma multi_compile _ KEYWORD_1"], Pragmas(source));
+        Assert.Contains("defined(KEYWORD_1)", source);
+        Assert.Equal(Write(shader, layout: ShaderLabKeywordLayout.Independent), source);
+    }
+
     [Fact]
     public void ACorruptLaterPassCannotChangeScopeOfAnEarlierDeclaration()
     {
@@ -209,25 +231,48 @@ public sealed partial class ShaderLabVariantTests
     [InlineData("SHADOWS_CUBE", "fragment")]
     [InlineData("SHADOWS_SOFT", "fragment")]
     [InlineData("SHADOWS_SHADOWMASK", "fragment")]
+    [InlineData("SHADOWS_SPLIT_SPHERES", "fragment")]
+    [InlineData("SHADOWS_SINGLE_CASCADE", "fragment")]
+    [InlineData("SHADOWS_NATIVE", "fragment")]
+    [InlineData("SHADOWS_CUBE_IN_DEPTH_TEX", "fragment")]
     [InlineData("DIRECTIONAL", "fragment")]
     [InlineData("POINT", "vertex")]
+    [InlineData("POINT_NOATT", "vertex")]
     [InlineData("SPOT", "vertex")]
     [InlineData("POINT_COOKIE", "vertex")]
     [InlineData("DIRECTIONAL_COOKIE", "fragment")]
     [InlineData("LIGHTPROBE_SH", "vertex")]
+    [InlineData("LIGHT_PROBE_PROXY_VOLUME", "fragment")]
+    [InlineData("UNITY_LIGHT_PROBE_PROXY_VOLUME", "fragment")]
     [InlineData("LIGHTMAP_ON", "vertex")]
+    [InlineData("LIGHTMAP_OFF", "vertex")]
+    [InlineData("DIRLIGHTMAP_OFF", "fragment")]
     [InlineData("DIRLIGHTMAP_COMBINED", "fragment")]
+    [InlineData("DYNAMICLIGHTMAP_OFF", "fragment")]
     [InlineData("DYNAMICLIGHTMAP_ON", "fragment")]
     [InlineData("LIGHTMAP_SHADOW_MIXING", "fragment")]
+    [InlineData("UNITY_LIGHTMAP_FULL_HDR", "fragment")]
+    [InlineData("UNITY_SPECCUBE_BOX_PROJECTION", "fragment")]
+    [InlineData("UNITY_SPECCUBE_BLENDING", "fragment")]
     [InlineData("STEREO_INSTANCING_ON", "vertex")]
     [InlineData("STEREO_MULTIVIEW_ON", "vertex")]
+    [InlineData("STEREO_CUBEMAP_RENDER_ON", "vertex")]
     [InlineData("UNITY_SINGLE_PASS_STEREO", "vertex")]
     [InlineData("INSTANCING_ON", "vertex")]
+    [InlineData("PROCEDURAL_ON", "vertex")]
     [InlineData("PROCEDURAL_INSTANCING_ON", "vertex")]
     [InlineData("DOTS_INSTANCING_ON", "vertex")]
     [InlineData("UNITY_HDR_ON", "fragment")]
+    [InlineData("UNITY_USE_NATIVE_HDR", "fragment")]
     [InlineData("SOFTPARTICLES_ON", "fragment")]
+    [InlineData("ETC1_EXTERNAL_ALPHA", "fragment")]
+    [InlineData("EDITOR_VISUALIZATION", "fragment")]
+    [InlineData("BILLBOARD_FACE_CAMERA_POS", "vertex")]
+    [InlineData("LOD_FADE_PERCENTAGE", "vertex")]
     [InlineData("LOD_FADE_CROSSFADE", "fragment")]
+    [InlineData("UNITY_HARDWARE_TIER1", "vertex")]
+    [InlineData("UNITY_HARDWARE_TIER2", "fragment")]
+    [InlineData("UNITY_HARDWARE_TIER3", "vertex")]
     public void BuiltInCannotBecomeLocalEvenInOneStage(string name, string stage)
     {
         var shader = Fixture([name], [0, 1], m => m, m => m);
@@ -255,6 +300,57 @@ public sealed partial class ShaderLabVariantTests
         Assert.Equal(["#pragma multi_compile _ SHADOWS_SCREEN", "#pragma multi_compile_local _ _CUSTOM",
             "#pragma multi_compile_local _ _OTHER"], Pragmas(source, false));
         AssertRoutes(shader, source, [0, 1, 2, 3, 4, 5]);
+    }
+
+    [Theory]
+    [InlineData(ShaderLabKeywordLayout.Independent)]
+    [InlineData(ShaderLabKeywordLayout.CacheGroups)]
+    [InlineData(ShaderLabKeywordLayout.CacheStageGroups)]
+    public void OnlyExactEngineNamesOverrideMaterialScope(ShaderLabKeywordLayout layout)
+    {
+        string[] engine = ["FOG_LINEAR", "STEREO_INSTANCING_ON", "INSTANCING_ON"];
+        string[] material = ["FOG_CUSTOM", "_USE_STEREO_UV", "_MY_INSTANCING_MODE", "VR_RIM", "fog_linear",
+            "SHADOWS_CUSTOM", "LIGHTPROBE_CUSTOM", "LIGHTMAP_CUSTOM", "DIRLIGHTMAP_CUSTOM",
+            "DYNAMICLIGHTMAP_CUSTOM", "LOD_FADE_CUSTOM"];
+        string[] names = [.. engine, .. material];
+        // All keywords are mutually exclusive, so only scope separates the two groups.
+        int[] masks = [0, .. Enumerable.Range(0, names.Length).Select(i => 1 << i)];
+        var shader = Fixture(names, masks, m => m, m => m);
+        shader.ParsedForm.KeywordFlags = [.. Enumerable.Repeat((byte)1, names.Length)];
+        var reported = new List<string>();
+        string source = Write(shader, layout: layout, reportScope: (name, flags, decision) =>
+        {
+            Assert.Equal((byte)1, flags);
+            Assert.Equal(engine.Contains(name) ? ShaderLabKeywordScopeDecision.BuiltIn
+                : ShaderLabKeywordScopeDecision.Local, decision);
+            reported.Add(name);
+        });
+
+        Assert.Equal(names, reported);
+        string[] independent = [.. engine.Select(name => $"#pragma multi_compile _ {name}"),
+            .. material.Select(name => $"#pragma multi_compile_local _ {name}")];
+        string[] grouped = [$"#pragma multi_compile _ {string.Join(' ', engine)}",
+            $"#pragma multi_compile_local _ {string.Join(' ', material)}"];
+        Assert.Equal(layout == ShaderLabKeywordLayout.Independent ? independent : grouped, Pragmas(source));
+        Assert.Equal(independent, Pragmas(source, false));
+        AssertRoutes(shader, source, masks);
+    }
+
+    [Theory]
+    [InlineData("_USE_STEREO_UV")]
+    [InlineData("_MY_INSTANCING_MODE")]
+    [InlineData("VR_RIM")]
+    [InlineData("XR_CUSTOM")]
+    [InlineData("UNITY_CUSTOM")]
+    [InlineData("SHADER_CUSTOM")]
+    public void StageProtectedMaterialKeywordRemainsLocalOnBothStages(string name)
+    {
+        var shader = Fixture([name], [0, 1], _ => 0, _ => 0);
+        shader.ParsedForm.KeywordFlags = [1];
+        var stats = new List<ShaderLabStageStatistics>();
+        Assert.Equal([$"#pragma multi_compile_local _ {name}"], Pragmas(Write(shader, stats)));
+        Assert.Equal(2, stats.Count);
+        Assert.All(stats, stage => Assert.Equal(ProtectedKeyword, Assert.Single(stage.Decisions).Disposition));
     }
 
     [Fact]

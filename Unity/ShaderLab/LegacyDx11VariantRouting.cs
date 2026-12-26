@@ -137,8 +137,9 @@ public static class LegacyDx11VariantRouting
         return families.All(family => family.Key == fallback || family.Count() == states);
     }
 
-    internal static bool IsVariantMacro(string symbol)
-        => Regex.IsMatch(symbol, @"\A[A-Za-z_][A-Za-z_0-9]*\z", RegexOptions.CultureInvariant)
+    internal static bool IsVariantMacro(string? symbol)
+        => !string.IsNullOrWhiteSpace(symbol)
+            && Regex.IsMatch(symbol, @"\A[A-Za-z_][A-Za-z_0-9]*\z", RegexOptions.CultureInvariant)
             && symbol is not ("_" or "defined" or "true" or "false" or "SHADER_TARGET" or "UNITY_VERSION")
             && !symbol.StartsWith("__", StringComparison.Ordinal)
             && !symbol.StartsWith("SHADER_STAGE_", StringComparison.Ordinal)
