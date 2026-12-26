@@ -20,8 +20,23 @@ using System.Text.Json;
 using Ruri.ShaderTools;
 using Ruri.ShaderTools.Binding;
 using Ruri.ShaderTools.Pipeline.Backend;
+using Ruri.ShaderTools.Spirv.ScalarLayout;
 
 using var decompiler = new ShaderDecompiler();
+if (args is [var path, "--vectorize"])
+{
+    var binary = File.ReadAllBytes(path);
+    var original = binary.ToArray();
+    ScalarBlockVectorizer.Vectorize(binary); // warm up before measuring
+    long start = GC.GetAllocatedBytesForCurrentThread();
+    var normalized = ScalarBlockVectorizer.Vectorize(binary);
+    long allocated = GC.GetAllocatedBytesForCurrentThread() - start;
+    Console.Write(JsonSerializer.Serialize(new {
+        normalized, allocated, same = ReferenceEquals(binary, normalized),
+        intact = original.AsSpan().SequenceEqual(binary)
+    }));
+    return;
+}
 if (args is [var input, "--wrong-model"])
 {
     // Bypass the resolver and deliberately ask for the fragment "main" as a vertex entry.
@@ -152,7 +167,7 @@ def module(*, target=1, vertex_first=True, shared=False, single=False,
     return pack(words)
 
 
-class InterstageSlots(unittest.TestCase):
+class PipelineTestCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         temp = tempfile.TemporaryDirectory()
@@ -216,6 +231,8 @@ class InterstageSlots(unittest.TestCase):
         self.check_tool("dxc", "-T", f"{profile}_6_0", "-E", "main", "-Fo", "dxc.bin", "shader.hlsl")
         return result
 
+
+class InterstageSlots(PipelineTestCase):
     def assert_interfaces(self, result, vertex, fragment):
         for interfaces in result["interfaces"]:
             self.assertCountEqual(interfaces, [10, 12])

@@ -42,6 +42,11 @@ internal static class ScalarBlockVectorizer
         SpirvModule module;
         try
         {
+            if (!NeedsSurvey(spirv))
+            {
+                return spirv;
+            }
+
             module = SpirvModule.Parse(spirv);
         }
         catch
@@ -69,6 +74,28 @@ internal static class ScalarBlockVectorizer
 
         ApplyIndexSplits(module, types, splits);
         return module.ToBytes();
+    }
+
+    // ArrayStride 4 is necessary, but only the survey can establish the block
+    // and element types. Skip parsing only after a complete instruction walk.
+    private static bool NeedsSurvey(ReadOnlySpan<byte> spirv)
+    {
+        if (spirv.Length % sizeof(uint) != 0) return true;
+
+        var reader = new SpirvModule.InstructionReader(SpirvModule.ReadWords(spirv));
+        while (reader.MoveNext())
+        {
+            if (reader.OpCode != SpvOpCode.OpDecorate) continue;
+            var words = reader.Current;
+            if (words.Length < 3 || (words[2] == Decoration.ArrayStride &&
+                (words.Length < 4 || words[3] == ScalarArrayStride)))
+            {
+                return true;
+            }
+        }
+
+        // Parse can still process the prefix before a malformed instruction.
+        return !reader.AtEnd;
     }
 
     // --- phase 1: widen float[4N] -> float4[N] ------------------------------

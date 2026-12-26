@@ -36,6 +36,16 @@ dotnet run -c Release --project Tests -- --compare ../../output/unity-implementa
 
 A 关闭复用，B 开启复用。每个目录独立成批，按原始顺序逐索引核对结果。预热后原始集跑 `ABBAABBA`，全唯一集跑 `ABBA`。耗时与托管分配均覆盖批处理和回调，排除读取文件、反序列化与结果校验。
 
+### 标量布局归一化基准
+
+保持测试代码一致，分别用原版和优化版的 `ScalarBlockVectorizer.cs` 运行以下命令。第二次将快照名改为 `after.bin`，再用 `fc.exe /b before.bin after.bin` 逐字节核对两份快照。
+
+```powershell
+dotnet run -c Release --project Tests -- --scalar-bench ../../output/unity-implementation before.bin
+```
+
+五组采集共 771 条，关闭批量复用，保留中间产物。预热一轮后测三轮，分别报告完整反编译、单独归一化和无 `ArrayStride 4` 子集的耗时与托管分配，以及进程峰值工作集。快照按输入顺序写入阶段、源码、结构化日志、归一化结果和后续 SPIR-V，写盘不计入耗时。
+
 ## ✅ 待办事项（Roadmap）
 
 * [ ] 将 SPIRV-Cross 反编译的狗屎hlsl代码重新编译到DXBC 让编译器优化指令数量 然后重新反编译回更可读的hlsl

@@ -20,6 +20,14 @@ internal static class BatchComparison
 
     public static void Run(string root)
     {
+        var (all, unique) = Load(root);
+        Console.WriteLine($".NET {Environment.Version}, Server GC {System.Runtime.GCSettings.IsServerGC}, SM 5.0, 8 workers, CPU cap 100%");
+        Measure(all, "ABBAABBA");
+        Measure(unique, "ABBA");
+    }
+
+    internal static (List<Request[]> All, List<Request[]> Unique) Load(string root, bool keepIntermediates = false)
+    {
         var all = new List<Request[]>();
         var unique = new List<Request[]>();
         foreach (var (capture, shader, total, count) in Cases)
@@ -36,6 +44,7 @@ internal static class BatchComparison
                 Request request = (binary, new DecompileOptions
                 {
                     ShaderModel = 50,
+                    KeepIntermediates = keepIntermediates,
                     Symbols = symbols.Deserialize<SerializedProgramData>()!,
                     UnityMetadata = new UnityShaderMetadata { Name = (string)program["BinaryFile"]! },
                 });
@@ -51,9 +60,7 @@ internal static class BatchComparison
             unique.Add(singles.ToArray());
         }
 
-        Console.WriteLine($".NET {Environment.Version}, Server GC {System.Runtime.GCSettings.IsServerGC}, SM 5.0, 8 workers, CPU cap 100%");
-        Measure(all, "ABBAABBA");
-        Measure(unique, "ABBA");
+        return (all, unique);
     }
 
     private static void Measure(List<Request[]> batches, string order)
@@ -108,7 +115,7 @@ internal static class BatchComparison
         return (sorted[(sorted.Length - 1) / 2] + sorted[sorted.Length / 2]) / 2;
     }
 
-    private static (DecompileResult[] Results, int Calls, double Seconds, long Bytes) Execute(Request[] batch, bool reuse)
+    internal static (DecompileResult[] Results, int Calls, double Seconds, long Bytes) Execute(Request[] batch, bool reuse)
     {
         var results = new DecompileResult[batch.Length];
         long allocated = GC.GetTotalAllocatedBytes(true);

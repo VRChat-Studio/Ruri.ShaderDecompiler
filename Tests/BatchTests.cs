@@ -4,6 +4,12 @@ using Ruri.ShaderTools.Pipeline.Batching;
 using Ruri.ShaderTools.Unity;
 using Request = (byte[] Binary, Ruri.ShaderTools.DecompileOptions Options);
 
+if (args is ["--scalar-bench", var captures, var snapshot])
+{
+    ScalarLayoutBenchmark.Run(captures, snapshot);
+    return;
+}
+
 if (args is ["--compare", var root])
 {
     BatchComparison.Run(root);
