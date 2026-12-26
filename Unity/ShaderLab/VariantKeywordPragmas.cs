@@ -59,9 +59,9 @@ internal static class VariantKeywordPragmas
             && stages.All(slot => slot.Stage is "Vertex" or "Fragment" or "Geometry");
         // Freeze the original groups first. Re-grouping after projection could turn
         // two independent dimensions into one mutually exclusive declaration.
-        if (scopeStages && stages.Length == 2 && commentsOnly
+        if (scopeStages && stages.Length == 2 && commentsOnly && directives is not null
             && groups.Any(group => group.StageMask == VariantEquivalenceAnalyzer.Shared))
-            VariantEquivalenceAnalyzer.ScopeSharedGroups(pass, names, groups, directives?.ReportStageStatistics);
+            VariantEquivalenceAnalyzer.ScopeSharedGroups(pass, names, groups, directives);
 
         var restored = groups.Select(group =>
         {

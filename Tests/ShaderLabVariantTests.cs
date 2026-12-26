@@ -41,9 +41,11 @@ public sealed class ShaderLabVariantTests
                select mode | (light == 0 ? 0 : 1 << (light - 1))];
 
     private static string Write(UnityShaderMetadata shader, List<ShaderLabStageStatistics>? stats = null,
-        ShaderLabKeywordLayout layout = ShaderLabKeywordLayout.CacheStageGroups, string annotation = Catalog)
+        ShaderLabKeywordLayout layout = ShaderLabKeywordLayout.CacheStageGroups, string annotation = Catalog,
+        ShaderLabVariantCostProfile? profile = null)
         => ShaderLabWriter.Write(shader, (_, _, _, _, _) => new([annotation], layout)
         {
+            VariantCostProfile = profile,
             ReportStageStatistics = stats is null ? null : stats.Add,
         });
 
@@ -140,11 +142,12 @@ public sealed class ShaderLabVariantTests
                           select a | b | c];
         var shader = Fixture(["A1", "A2", "B1", "B2", "C", "D"], masks, _ => 1, _ => 2);
         var stats = new List<ShaderLabStageStatistics>();
-        string source = Write(shader, stats);
+        var profile = new ShaderLabVariantCostProfile(1, 4);
+        string source = Write(shader, stats, profile: profile);
         Assert.Equal([12, 3], stats.Select(s => s.ProjectedVariants));
         Assert.Single(Pragmas(source), line => line.StartsWith("#pragma multi_compile_fragment "));
         AssertRoutes(shader, source, masks);
-        Assert.Equal(source, Write(shader));
+        Assert.Equal(source, Write(shader, profile: profile));
     }
 
     [Fact]
@@ -153,7 +156,7 @@ public sealed class ShaderLabVariantTests
         int[] masks = [0, 1, 2, 4, 8, 16, 17, 18, 20, 24];
         var shader = Fixture(["A", "B", "C", "D", "TOGGLE"], masks, m => m & 15, _ => 0);
         var stats = new List<ShaderLabStageStatistics>();
-        string source = Write(shader, stats);
+        string source = Write(shader, stats, profile: new(1, 4));
         // Once the five-state group is VS-only, 5 + 4*2 costs less than 10 + 4*1.
         Assert.Equal(["#pragma multi_compile_vertex _ A B C D", "#pragma multi_compile_fragment _ TOGGLE"], Pragmas(source));
         Assert.Equal([5, 2], stats.Select(s => s.ProjectedVariants));
@@ -161,15 +164,14 @@ public sealed class ShaderLabVariantTests
     }
 
     [Fact]
-    public void LargeSearchUsesWeightedLargestFirstAndReturnsOriginalGroupOrder()
+    public void LargeSearchFindsTheExactTieWithFewerFragmentsInOriginalGroupOrder()
     {
-        // Exercise the planner without emitting two 53,248-row shader stages.
+        // The old greedy plan (416,128) ties (512,104) at weight 4.
         int[] states = [.. Enumerable.Repeat(2, 12), 13];
         const int count = 13 * 4096;
         var keep = VariantEquivalenceAnalyzer.ChooseVertexBindings(count, count, states);
-        Assert.Equal(states.Length, keep.Length);
-        Assert.True(keep[^1]);
-        Assert.Equal(5, keep[..12].Count(onVertex => onVertex));
+        Assert.NotNull(keep);
+        Assert.Equal([.. Enumerable.Repeat(true, 9), false, false, false, false], keep);
         Assert.Equal(keep, VariantEquivalenceAnalyzer.ChooseVertexBindings(count, count, states));
     }
 
@@ -177,7 +179,158 @@ public sealed class ShaderLabVariantTests
     public void WeightedCostUsesWideArithmeticAndBreaksTiesInFavorOfFewerFragments()
     {
         // Both plans cost 2,400,000,000, beyond the signed 32-bit range.
-        Assert.True(Assert.Single(VariantEquivalenceAnalyzer.ChooseVertexBindings(1_600_000_000, 400_000_000, [2])));
+        var keep = VariantEquivalenceAnalyzer.ChooseVertexBindings(1_600_000_000, 400_000_000, [2]);
+        Assert.NotNull(keep);
+        Assert.True(Assert.Single(keep));
+    }
+
+    // 12 shared assignments, eight VS-only combinations. ALWAYS is present in
+    // every row, so the pragma products are twice the catalog counts.
+    private static (UnityShaderMetadata Shader, int[] Masks) Forward(bool vertexUsesSecond, bool fragmentUsesSecond)
+    {
+        int[] masks = [.. from local in new[] { 0, 32, 64, 128 }
+                          from toggle in new[] { 0, 16 }
+                          from mode in new[] { 0, 4, 8 }
+                          from shared in Enumerable.Range(0, 4)
+                          select 256 | local | toggle | mode | shared];
+        var shader = Fixture(["FIRST", "SECOND", "MODE_A", "MODE_B", "LOCAL", "X", "Y", "Z", "ALWAYS"],
+            masks, m => m & (vertexUsesSecond ? ~1 : ~3), m => m & (fragmentUsesSecond ? ~1 : ~3));
+        var fragments = Pass(shader).ProgFragment!.SubPrograms;
+        fragments.RemoveRange(12, 84);
+        foreach (var row in fragments) row.SourceCode = row.SourceCode!.PadLeft(800);
+        return (shader, masks);
+    }
+
+    [Fact]
+    public void HeavyFragmentMovesTheToggleToVertexWithoutRewritingCatalogCounts()
+    {
+        var (shader, masks) = Forward(true, true);
+        var stats = new List<ShaderLabStageStatistics>();
+        var source = Write(shader, stats);
+        Assert.Equal([96, 12], stats.Select(s => s.OriginalVariants));
+        Assert.Equal([96, 6], stats.Select(s => s.ProjectedVariants));
+        Assert.Equal<long?>([192, 24], stats.Select(s => s.OriginalPragmaVariants));
+        Assert.Equal<long?>([192, 12], stats.Select(s => s.ProjectedPragmaVariants));
+        Assert.Equal<double?>([96, 48], stats.Select(s => s.EstimatedCompileCost));
+        Assert.Contains("#pragma multi_compile_vertex _ FIRST", Pragmas(source));
+        Assert.Contains("#pragma multi_compile _ SECOND", Pragmas(source));
+        AssertRoutes(shader, source, masks);
+
+        stats.Clear();
+        var legacy = Write(shader, stats, profile: new(1, 4));
+        Assert.Equal([48, 12], stats.Select(s => s.ProjectedVariants));
+        Assert.Contains("#pragma multi_compile_fragment _ FIRST", Pragmas(legacy));
+        Assert.Equal(Pragmas(legacy, false), Pragmas(source, false));
+        Assert.Equal(legacy.Split("// Stage: Vertex").Last(), source.Split("// Stage: Vertex").Last());
+    }
+
+    [Fact]
+    public void ForcedVertexReductionPrecedesPricingAtFortyEightToTwelve()
+    {
+        var (shader, masks) = Forward(false, true);
+        var stats = new List<ShaderLabStageStatistics>();
+        var source = Write(shader, stats, profile: new(1, 4));
+        Assert.Equal([48, 6], stats.Select(s => s.ProjectedVariants));
+        Assert.Contains("#pragma multi_compile_vertex _ FIRST", Pragmas(source));
+        Assert.Contains("#pragma multi_compile_fragment _ SECOND", Pragmas(source));
+        AssertRoutes(shader, source, masks);
+    }
+
+    [Fact]
+    public void MeasuredRetentionPricesTwoTogglesWithoutChangingTheirStateCounts()
+    {
+        var (shader, masks) = Forward(false, false);
+        var stats = new List<ShaderLabStageStatistics>();
+        var source = Write(shader, stats);
+        Assert.Equal([48, 6], stats.Select(s => s.ProjectedVariants));
+        Assert.Contains("#pragma multi_compile_vertex _ FIRST", Pragmas(source));
+        Assert.Contains("#pragma multi_compile_fragment _ SECOND", Pragmas(source));
+        AssertRoutes(shader, source, masks);
+
+        stats.Clear();
+        var profile = new ShaderLabVariantCostProfile(1, 7, VertexRetention: 0.25);
+        var measured = Write(shader, stats, profile: profile);
+        Assert.Equal([96, 3], stats.Select(s => s.ProjectedVariants));
+        Assert.Equal<double?>([24, 21], stats.Select(s => s.EstimatedCompileCost));
+        Assert.Equal<long?>([192, 6], stats.Select(s => s.ProjectedPragmaVariants));
+        Assert.Contains("#pragma multi_compile_vertex _ FIRST", Pragmas(measured));
+        Assert.Contains("#pragma multi_compile_vertex _ SECOND", Pragmas(measured));
+        AssertRoutes(shader, measured, masks);
+        Assert.Equal(source, Write(shader));
+    }
+
+    [Fact]
+    public void HeuristicPricesEveryTrimmedRowIncludingRepeatedPrograms()
+    {
+        var shader = Fixture(["KEY", "A", "B"], [0, 1, 2, 3, 4, 5], m => m & 6, m => m & 4);
+        foreach (var row in Pass(shader).ProgVertex!.SubPrograms)
+            row.SourceCode = row.SourceCode!.PadLeft(100);
+        foreach (var row in Pass(shader).ProgFragment!.SubPrograms)
+            row.SourceCode = row.SourceCode!.PadLeft(row.KeywordIndices.Contains(2) ? 800 : 425) + new string(' ', 600);
+        var stats = new List<ShaderLabStageStatistics>();
+        Write(shader, stats);
+        // Mean length (4*425 + 2*800)/6 = 550, so each of three projected rows costs 5.5.
+        Assert.Equal(3, stats[1].ProjectedVariants);
+        Assert.Equal(16.5, stats[1].EstimatedCompileCost);
+    }
+
+    [Theory]
+    [InlineData(10, 1, 1)]
+    [InlineData(2, 4, 0.125)]
+    [InlineData(double.MaxValue, double.Epsilon, 1)]
+    public void CheapFragmentsCanKeepBothToggles(double vertex, double fragment, double retention)
+    {
+        var shader = Fixture(["FIRST", "SECOND"], [0, 1, 2, 3], _ => 0, _ => 1);
+        var stats = new List<ShaderLabStageStatistics>();
+        var source = Write(shader, stats, profile: new(vertex, fragment, FragmentRetention: retention));
+        Assert.Equal([1, 4], stats.Select(s => s.ProjectedVariants));
+        Assert.All(Pragmas(source), line => Assert.StartsWith("#pragma multi_compile_fragment ", line));
+        AssertRoutes(shader, source, [0, 1, 2, 3]);
+    }
+
+    [Theory]
+    [InlineData(0, 1, 1, 1)]
+    [InlineData(1, -1, 1, 1)]
+    [InlineData(double.NaN, 1, 1, 1)]
+    [InlineData(1, double.PositiveInfinity, 1, 1)]
+    [InlineData(1, 1, 0, 1)]
+    [InlineData(1, 1, 1, -0.1)]
+    [InlineData(1, 1, 1.1, 1)]
+    [InlineData(1, 1, 1, double.NaN)]
+    public void InvalidProfilesUseTheWholeHeuristic(double v, double f, double vr, double fr)
+    {
+        var (shader, _) = Forward(true, true);
+        var stats = new List<ShaderLabStageStatistics>();
+        Assert.Equal(Write(shader), Write(shader, stats, profile: new(v, f, vr, fr)));
+        Assert.Equal<double?>([96, 48], stats.Select(s => s.EstimatedCompileCost));
+    }
+
+    [Fact]
+    public void OverflowingPriceRatioStillFavorsFewerFragmentsWithinBudget()
+    {
+        var (shader, _) = Forward(false, false);
+        var stats = new List<ShaderLabStageStatistics>();
+        Write(shader, stats, profile: new(double.Epsilon, double.MaxValue));
+        Assert.Equal([96, 3], stats.Select(s => s.ProjectedVariants));
+        Assert.Null(stats[1].EstimatedCompileCost);
+    }
+
+    [Fact]
+    public void SparsePragmaProductCanOverflowWithoutAffectingTheProjection()
+    {
+        var shader = Fixture(["KEY"], [0, 1], _ => 0, _ => 0);
+        for (ushort i = 1; i <= 62; i++)
+        {
+            shader.ParsedForm.KeywordNames.Add($"ALWAYS_{i}");
+            foreach (var (_, stage) in Pass(shader).EnumerateProgramSlots())
+                foreach (var row in stage.SubPrograms) row.KeywordIndices.Add(i);
+        }
+        var stats = new List<ShaderLabStageStatistics>();
+        Write(shader, stats);
+        Assert.Equal([2, 1], stats.Select(s => s.ProjectedVariants));
+        Assert.All(stats, s => Assert.Null(s.OriginalPragmaVariants));
+        Assert.Null(stats[0].ProjectedPragmaVariants);
+        Assert.Equal(1L << 62, stats[1].ProjectedPragmaVariants);
     }
 
     [Fact]
@@ -423,8 +576,13 @@ public sealed class ShaderLabVariantTests
         var shader = Fixture(["MODE", "KEY"], [0, 1, 2, 3], m => m, m => m & 1);
         Pass(shader).ProgVertex!.SubPrograms.RemoveRange(1, 2);
         var stats = new List<ShaderLabStageStatistics>();
-        Assert.Contains("#pragma multi_compile _ KEY", Pragmas(Write(shader, stats)));
-        Assert.All(stats, s => Assert.All(s.Decisions, d => Assert.Equal(UnprovenRouting, d.Disposition)));
+        Assert.Contains("#pragma multi_compile _ KEY", Pragmas(Write(shader, stats, profile: new(1, 1000))));
+        Assert.All(stats, s =>
+        {
+            Assert.Null(s.EstimatedCompileCost);
+            Assert.Equal(s.OriginalPragmaVariants, s.ProjectedPragmaVariants);
+            Assert.All(s.Decisions, d => Assert.Equal(UnprovenRouting, d.Disposition));
+        });
     }
 
     [Fact]

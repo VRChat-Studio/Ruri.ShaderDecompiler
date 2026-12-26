@@ -20,6 +20,24 @@
 
 ---
 
+## D3D11 变体编译成本
+
+使用 `ShaderLabKeywordLayout.CacheStageGroups` 时，只有通过覆盖与程序等价检查的双阶段关键字组才参与分配。默认按每行 HLSL 正文平均长度的 Fragment / Vertex 比值估算相对成本，范围为 4 到 8。调用方可以在 `ShaderLabPassOptions` 回调中按 Pass 提供实测数据。
+
+```csharp
+var directives = new ShaderLabPassDirectives(annotations, ShaderLabKeywordLayout.CacheStageGroups)
+{
+    VariantCostProfile = new ShaderLabVariantCostProfile(
+        VertexUnitCost: 1, FragmentUnitCost: 7, VertexRetention: 0.25, FragmentRetention: 1),
+    ReportStageStatistics = stats => Console.WriteLine(
+        $"{stats.Stage}  {stats.ProjectedVariants} rows  {stats.EstimatedCompileCost} cost")
+};
+```
+
+两个阶段使用相同的单条编译耗时单位。保留比例取过滤后变体数除以对应的过滤前行数，默认均为 1。缓存命中也算保留。配置无效时整组回退到默认估算。优化器最小化两阶段的「投影行数 × 保留比例 × 单条成本」之和。同成本时优先减少 Fragment 行数。
+
+相对旧版权重 4 的分配结果，每个 Pass 的 Vertex 投影行数最多翻倍，且最多增加 128 行。`OriginalVariants` 和 `ProjectedVariants` 始终按 Unity 过滤前的 catalog 行数统计。`OriginalPragmaVariants` 和 `ProjectedPragmaVariants` 记录 D3D11 声明的理论组合数。`EstimatedCompileCost` 使用配置的单位，缺少有效配置时以一次 Vertex 编译为单位。
+
 ## 批量反编译与回归
 
 `DecompileEach` 和批量 `Decompile` 在同一次调用内回看最近 32 条输入。二进制、格式、Shader Model、细分顶点标志、顶点输入和有序符号数据须一致。符号表中仅忽略诊断标签 `DebugName`。每条请求都有独立结果，保留自己的符号表和 Unity 元数据。请在对应回调前保持输入不变。

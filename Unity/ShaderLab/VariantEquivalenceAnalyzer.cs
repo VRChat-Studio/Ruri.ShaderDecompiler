@@ -21,8 +21,11 @@ internal static class VariantEquivalenceAnalyzer
     }
 
     internal static void ScopeSharedGroups(UnitySerializedPass pass, List<string> names,
-        List<KeywordGroup> groups, Action<ShaderLabStageStatistics>? report)
+        List<KeywordGroup> groups, ShaderLabPassDirectives directives)
     {
+        var report = directives.ReportStageStatistics;
+        long? vertexPragmas = report is null ? null : PragmaVariants(Vertex);
+        long? fragmentPragmas = report is null ? null : PragmaVariants(Fragment);
         var vertex = LegacyDx11VariantRouting.BuildStage(pass.ProgVertex!.SubPrograms);
         var fragment = LegacyDx11VariantRouting.BuildStage(pass.ProgFragment!.SubPrograms);
         var indices = vertex.Keywords.ToDictionary(index => names[index], StringComparer.Ordinal);
@@ -78,8 +81,14 @@ internal static class VariantEquivalenceAnalyzer
 
         // Keep each interchangeable group bound on exactly one stage. Price the
         // remaining choices after accounting for all forced stage assignments.
-        bool[] keepOnVertex = ChooseVertexBindings(vertexCount, fragmentCount,
-            interchangeable.Select(i => dimensions[i].States).ToArray());
+        var (vertexCost, fragmentCost) = UnitCosts(directives.VariantCostProfile, vs, ps);
+        var keepOnVertex = ChooseVertexBindings(vertexCount, fragmentCount,
+            interchangeable.Select(i => dimensions[i].States).ToArray(), fragmentCost / vertexCost);
+        if (keepOnVertex is null)
+        {
+            Skip(UnprovenRouting);
+            return;
+        }
         for (int j = 0; j < interchangeable.Count; j++)
         {
             int i = interchangeable[j];
@@ -108,63 +117,127 @@ internal static class VariantEquivalenceAnalyzer
             int mask = v[i] == RemovedFromStage ? Fragment : f[i] == RemovedFromStage ? Vertex : Shared;
             groups[index] = groups[index] with { StageMask = mask };
         }
-        Report("Vertex", vs.Count, vs.DistinctPrograms, vertexCount, v);
-        Report("Fragment", ps.Count, ps.DistinctPrograms, fragmentCount, f);
+        Report(Vertex, vs.Count, vs.DistinctPrograms, vertexCount, v, vertexCost);
+        Report(Fragment, ps.Count, ps.DistinctPrograms, fragmentCount, f, fragmentCost);
 
         void Skip(ShaderLabKeywordDisposition reason)
         {
             if (report is null) return;
             var decisions = Enumerable.Repeat(reason, dimensions.Length).ToArray();
             int vc = pass.ProgVertex.SubPrograms.Count, fc = pass.ProgFragment.SubPrograms.Count;
-            Report("Vertex", vc, null, vc, decisions);
-            Report("Fragment", fc, null, fc, decisions);
+            Report(Vertex, vc, null, vc, decisions);
+            Report(Fragment, fc, null, fc, decisions);
         }
 
-        void Report(string stage, int original, int? distinct, int projected, ShaderLabKeywordDisposition[] decisions)
-            => report?.Invoke(new(stage, original, distinct, projected, dimensions.Select((d, i) =>
-                new ShaderLabKeywordDecision(Array.AsReadOnly(d.Names), decisions[i])).ToArray()));
+        long? PragmaVariants(int stage)
+        {
+            long product = 1;
+            foreach (var group in groups)
+            {
+                if ((group.StageMask & stage) == 0) continue;
+                long states = group.Keywords.Count + 1L;
+                if (product > long.MaxValue / states) return null;
+                product *= states;
+            }
+            return product;
+        }
+
+        void Report(int stage, int original, int? distinct, int projected, ShaderLabKeywordDisposition[] decisions,
+            double? unitCost = null)
+            => report?.Invoke(new(stage == Vertex ? "Vertex" : "Fragment", original, distinct, projected,
+                dimensions.Select((d, i) => new ShaderLabKeywordDecision(Array.AsReadOnly(d.Names), decisions[i])).ToArray())
+            {
+                OriginalPragmaVariants = stage == Vertex ? vertexPragmas : fragmentPragmas,
+                ProjectedPragmaVariants = PragmaVariants(stage),
+                EstimatedCompileCost = unitCost * projected is double cost && double.IsFinite(cost) ? cost : null,
+            });
     }
 
-    // Relative compile costs are a heuristic. Both input counts still include
-    // every interchangeable dimension. Keeping a group on VS divides the PS count.
-    internal static bool[] ChooseVertexBindings(int vertexCount, int fragmentCount, int[] states)
+    private const int LegacyWeight = 4, MaxHeuristicWeight = 8;
+    private const int LegacyExactLimit = 12, MaxVertexGrowth = 2, MaxExtraVertices = 128;
+
+    private static (double Vertex, double Fragment) UnitCosts(ShaderLabVariantCostProfile? profile, Stage vs, Stage ps)
     {
-        const long FragmentWeight = 4;
-        const int ExactLimit = 12;
-        var keep = new bool[states.Length];
-        if (states.Length > ExactLimit)
+        if (profile is { VertexRetention: > 0 and <= 1, FragmentRetention: > 0 and <= 1 })
         {
-            // Make the largest decisions first, removing each group from the
-            // currently more expensive stage. Stable ordering breaks size ties.
-            foreach (int i in Enumerable.Range(0, states.Length).OrderByDescending(i => states[i]))
-            {
-                keep[i] = vertexCount <= FragmentWeight * fragmentCount;
-                if (keep[i]) fragmentCount /= states[i];
-                else vertexCount /= states[i];
-            }
-            return keep;
+            double vertex = profile.VertexUnitCost * profile.VertexRetention;
+            double fragment = profile.FragmentUnitCost * profile.FragmentRetention;
+            if (double.IsFinite(vertex) && vertex > 0 && double.IsFinite(fragment) && fragment > 0)
+                return (vertex, fragment);
         }
 
-        long bestCost = long.MaxValue;
-        int bestMask = 0, bestFragments = int.MaxValue;
-        for (int mask = 0; mask < (1 << states.Length); mask++)
+        // Count every catalog row, including repeated bodies. Text size is only a
+        // weak proxy for compiler work, so bound its influence in both directions.
+        return (1, Math.Clamp(ps.MeanBodyLength / vs.MeanBodyLength, LegacyWeight, MaxHeuristicWeight));
+    }
+
+    // Both counts include all interchangeable groups. With total state product S,
+    // assigning product X to VS gives (vertexCount / S * X, fragmentCount / X).
+    internal static bool[]? ChooseVertexBindings(int vertexCount, int fragmentCount, int[] states,
+        double fragmentWeight = LegacyWeight)
+    {
+        if (states.Length == 0) return [];
+        long total = 1;
+        foreach (int size in states)
         {
-            int vs = vertexCount, ps = fragmentCount;
-            for (int i = 0; i < states.Length; i++)
-            {
-                if ((mask & (1 << i)) != 0) ps /= states[i];
-                else vs /= states[i];
-            }
-            long cost = vs + FragmentWeight * ps;
-            if (cost < bestCost || (cost == bestCost && ps < bestFragments))
-            {
-                bestCost = cost;
-                bestFragments = ps;
-                bestMask = mask;
-            }
+            if (size < 2 || total > Math.Min(vertexCount, fragmentCount) / size) return null;
+            total *= size;
         }
-        for (int i = 0; i < keep.Length; i++) keep[i] = (bestMask & (1 << i)) != 0;
+        if (vertexCount % total != 0 || fragmentCount % total != 0) return null;
+        int baseVertices = vertexCount / (int)total;
+
+        // Every reachable product divides S. S fits in an Int32, so there are at
+        // most 30 groups. Adding bits low to high keeps the smallest original mask
+        // for each product, including ties between differently sized groups.
+        var masks = new Dictionary<int, int> { [1] = 0 };
+        for (int i = 0; i < states.Length; i++)
+            foreach (var (product, mask) in masks.ToArray())
+                masks.TryAdd(product * states[i], mask | (1 << i));
+
+        // Anchor the budget to the previous allocator, including its large-pass
+        // fallback. Frozen VS pragma space also grows by exactly X / legacyX,
+        // even when sparse catalogs have fewer rows than the pragma product.
+        int legacyVertices = states.Length <= LegacyExactLimit
+            ? baseVertices * BestProduct(LegacyWeight, vertexCount)
+            : LegacyGreedyVertices(vertexCount, fragmentCount, states);
+        long budget = Math.Min(vertexCount, Math.Min((long)MaxVertexGrowth * legacyVertices,
+            (long)legacyVertices + MaxExtraVertices));
+
+        // A larger ratio cannot change the ordering for Int32 row counts, even
+        // when division of two finite measured prices overflowed to infinity.
+        int selected = masks[BestProduct(Math.Min(fragmentWeight, int.MaxValue), budget)];
+        var keep = new bool[states.Length];
+        for (int i = 0; i < keep.Length; i++) keep[i] = (selected & (1 << i)) != 0;
         return keep;
+
+        int BestProduct(double weight, long vertexBudget)
+        {
+            double bestCost = double.PositiveInfinity;
+            int best = 1;
+            foreach (int product in masks.Keys)
+            {
+                int vertices = baseVertices * product;
+                if (vertices > vertexBudget) continue;
+                double cost = vertices + weight * (fragmentCount / product);
+                // Larger product means fewer fragments for the same cost.
+                if (cost < bestCost || (cost == bestCost && product > best))
+                {
+                    bestCost = cost;
+                    best = product;
+                }
+            }
+            return best;
+        }
+    }
+
+    private static int LegacyGreedyVertices(int vertices, int fragments, int[] states)
+    {
+        foreach (int size in states.OrderDescending())
+        {
+            if (vertices <= (long)LegacyWeight * fragments) fragments /= size;
+            else vertices /= size;
+        }
+        return vertices;
     }
 
     private readonly record struct Layout(byte[] Bytes)
@@ -185,7 +258,9 @@ internal static class VariantEquivalenceAnalyzer
     {
         private readonly List<(ushort[] Keywords, int Program)> _rows = [];
         private readonly HashSet<string> _bodies = new(StringComparer.Ordinal);
+        private long _bodyLength;
         public int Count => _rows.Count;
+        public double MeanBodyLength => (double)_bodyLength / Count;
         public int DistinctPrograms { get; private set; }
 
         public static Stage? Read(UnitySerializedProgram program, BatchOptionWriter writer)
@@ -207,6 +282,7 @@ internal static class VariantEquivalenceAnalyzer
                     // Includes the final linked entry point, IO semantics, interpolation,
                     // resource declarations and executable code. Match WriteBody exactly.
                     string body = TextLines.TrimTrailingWhitespace(row.SourceCode);
+                    stage._bodyLength += body.Length;
                     var parameters = row.Parameters;
                     var layout = new Layout(writer.EncodeSymbols(parameters).ToArray());
                     // Empty tables and partial constant buffers can leave layout

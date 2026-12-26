@@ -19,16 +19,37 @@ public enum ShaderLabKeywordLayout
 
 public sealed record ShaderLabPassDirectives(IEnumerable<string> Annotations, ShaderLabKeywordLayout KeywordLayout)
 {
+    /// <summary>Optional measured costs for allocating interchangeable D3D11 keyword groups.</summary>
+    public ShaderLabVariantCostProfile? VariantCostProfile { get; init; }
+
     /// <summary>Optional per-pass observer for shared D3D11 vertex/fragment keyword analysis.</summary>
     public Action<ShaderLabStageStatistics>? ReportStageStatistics { get; init; }
 }
+
+/// <summary>
+/// Per-variant compile costs in the same units and fractions of catalog rows retained by the build.
+/// Both costs must be finite and positive, both fractions in (0, 1]. Invalid profiles fall back
+/// to the source-length heuristic for the entire pass. These estimates only affect pricing.
+/// </summary>
+public sealed record ShaderLabVariantCostProfile(double VertexUnitCost, double FragmentUnitCost,
+    double VertexRetention = 1, double FragmentRetention = 1);
 
 /// <summary>
 /// Counts refer to original catalog rows and their projections, before Unity's own filtering.
 /// DistinctPrograms is null when the program identity could not be established.
 /// </summary>
 public sealed record ShaderLabStageStatistics(string Stage, int OriginalVariants, int? DistinctPrograms,
-    int ProjectedVariants, IReadOnlyList<ShaderLabKeywordDecision> Decisions);
+    int ProjectedVariants, IReadOnlyList<ShaderLabKeywordDecision> Decisions)
+{
+    /// <summary>Cartesian products of the D3D11 pragma groups before and after scoping.
+    /// A product outside the range of Int64 is reported as null.</summary>
+    public long? OriginalPragmaVariants { get; init; }
+    public long? ProjectedPragmaVariants { get; init; }
+
+    /// <summary>Projected rows times effective unit cost, in profile units or heuristic VS units.
+    /// Null if analysis was skipped or the estimate cannot be represented.</summary>
+    public double? EstimatedCompileCost { get; init; }
+}
 
 /// <summary>One recovered shared multi_compile group, with an implicit off state.</summary>
 public sealed record ShaderLabKeywordDecision(IReadOnlyList<string> Keywords, ShaderLabKeywordDisposition Disposition);
