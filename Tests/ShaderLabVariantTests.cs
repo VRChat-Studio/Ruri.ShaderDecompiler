@@ -42,17 +42,19 @@ public sealed partial class ShaderLabVariantTests
 
     private static string Write(UnityShaderMetadata shader, List<ShaderLabStageStatistics>? stats = null,
         ShaderLabKeywordLayout layout = ShaderLabKeywordLayout.CacheStageGroups, string annotation = Catalog,
-        ShaderLabVariantCostProfile? profile = null)
+        ShaderLabVariantCostProfile? profile = null, Action<string, byte?, ShaderLabKeywordScopeDecision>? reportScope = null)
         => ShaderLabWriter.Write(shader, (_, _, _, _, _) => new([annotation], layout)
         {
             VariantCostProfile = profile,
             ReportStageStatistics = stats is null ? null : stats.Add,
+            ReportKeywordScope = reportScope,
         });
 
     // Parse the actual two emitted pragma branches, so a declaration in the
     // non-D3D11 fallback cannot hide an unbound catalog keyword on D3D11.
     private static string[] Pragmas(string source, bool d3d = true)
     {
+        Assert.DoesNotContain("#pragma shader_feature", source);
         var result = new List<string>();
         bool visible = true;
         foreach (string line in source.Split('\n').Select(s => s.Trim()))
@@ -61,9 +63,238 @@ public sealed partial class ShaderLabVariantTests
             if (line == "#if defined(SHADER_API_D3D11)") visible = d3d;
             if (line == "#else") visible = !d3d;
             if (line == "#endif") visible = true;
-            if (visible && line.StartsWith("#pragma multi_compile")) result.Add(line);
+            if (!visible) continue;
+            if (!line.StartsWith("#pragma multi_compile")) continue;
+            Assert.Matches(@"^#pragma multi_compile(_local)?(_vertex|_fragment|_geometry)? _ \S", line);
+            result.Add(line);
         }
         return result.ToArray();
+    }
+
+    [Fact]
+    public void OnlyStaticLocalRestoresScopeAcrossAllFlagBytes()
+    {
+        var shader = Binary();
+        var indices = Enumerable.Range(0, 256).Select(i => (ushort)i).ToList();
+        shader.ParsedForm.KeywordNames = indices.Select(i => $"K{i}").ToList();
+        shader.ParsedForm.KeywordFlags = indices.Select(i => (byte)i).ToList();
+        foreach (var (_, slot) in Pass(shader).EnumerateProgramSlots())
+            slot.SubPrograms[1].KeywordIndices = [.. indices];
+
+        var reports = new List<(string, byte?, ShaderLabKeywordScopeDecision)>();
+        string source = Write(shader, layout: ShaderLabKeywordLayout.Independent,
+            reportScope: (name, flags, decision) => reports.Add((name, flags, decision)));
+        var lines = Pragmas(source);
+        Assert.Equal(256, reports.Count);
+        Assert.Equal(256, lines.Length);
+        foreach (ushort i in indices)
+        {
+            var expected = i switch
+            {
+                0 => ShaderLabKeywordScopeDecision.Global,
+                1 => ShaderLabKeywordScopeDecision.Local,
+                2 or 3 => ShaderLabKeywordScopeDecision.Dynamic,
+                _ => ShaderLabKeywordScopeDecision.UnknownFlags,
+            };
+            Assert.Equal(($"K{i}", (byte?)i, expected), reports[i]);
+            Assert.Equal(i == 1 ? "#pragma multi_compile_local _ K1" : $"#pragma multi_compile _ K{i}", lines[i]);
+        }
+    }
+
+    [Theory]
+    [InlineData(ShaderLabKeywordLayout.Independent)]
+    [InlineData(ShaderLabKeywordLayout.CacheGroups)]
+    [InlineData(ShaderLabKeywordLayout.CacheStageGroups)]
+    public void ScopeSeparatesExclusiveGroupsAndPreservesBothBranches(ShaderLabKeywordLayout layout)
+    {
+        // Encounter order intentionally differs from the serialized name/flag order.
+        var shader = Fixture(["G1", "L1", "G2", "L2"], [0, 2, 1, 8, 4], m => m, m => m);
+        string legacy = Write(shader, layout: layout);
+        shader.ParsedForm.KeywordFlags = [0, 0, 0, 0];
+        Assert.Equal(legacy, Write(shader, layout: layout));
+        shader.ParsedForm.KeywordFlags = [0, 1, 0, 1];
+        string source = Write(shader, layout: layout);
+        string[] independent = ["#pragma multi_compile_local _ L1", "#pragma multi_compile _ G1",
+            "#pragma multi_compile_local _ L2", "#pragma multi_compile _ G2"];
+        string[] grouped = ["#pragma multi_compile_local _ L1 L2", "#pragma multi_compile _ G1 G2"];
+        Assert.Equal(layout == ShaderLabKeywordLayout.Independent ? independent : grouped, Pragmas(source));
+        Assert.Equal(independent, Pragmas(source, false));
+        Assert.Equal(independent, Pragmas(ShaderLabWriter.Write(shader)));
+        Assert.Equal(legacy.Split("// Stage: Vertex").Last(), source.Split("// Stage: Vertex").Last());
+        AssertRoutes(shader, source, [0, 1, 2, 4, 8, 3, 6, 9, 12]);
+        AssertRoutes(shader, source, Enumerable.Range(0, 16), d3d: false);
+    }
+
+    [Theory]
+    [InlineData(ShaderLabKeywordScopeDecision.MissingFlags)]
+    [InlineData(ShaderLabKeywordScopeDecision.LengthMismatch)]
+    [InlineData(ShaderLabKeywordScopeDecision.LegacyNames)]
+    [InlineData(ShaderLabKeywordScopeDecision.DuplicateName)]
+    [InlineData(ShaderLabKeywordScopeDecision.InvalidName)]
+    [InlineData(ShaderLabKeywordScopeDecision.IndexOutOfRange)]
+    [InlineData(ShaderLabKeywordScopeDecision.DuplicateIndex)]
+    public void BrokenScopeMappingRetainsLegacyOutput(ShaderLabKeywordScopeDecision reason)
+    {
+        var shader = Fixture(["A", "B"], [0, 1, 2], m => m, _ => 0);
+        var pass = Pass(shader);
+        var form = shader.ParsedForm;
+        form.KeywordFlags = [1, 0];
+        switch (reason)
+        {
+            case ShaderLabKeywordScopeDecision.MissingFlags: form.KeywordFlags.Clear(); break;
+            case ShaderLabKeywordScopeDecision.LengthMismatch: form.KeywordFlags.RemoveAt(1); break;
+            case ShaderLabKeywordScopeDecision.LegacyNames:
+                pass.NameIndices = [new() { First = "A", Second = 0 }, new() { First = "B", Second = 1 }];
+                form.KeywordNames.Clear();
+                break;
+            case ShaderLabKeywordScopeDecision.DuplicateName: form.KeywordNames[1] = "A"; break;
+            case ShaderLabKeywordScopeDecision.InvalidName: form.KeywordNames[1] = "BAD-NAME"; break;
+            case ShaderLabKeywordScopeDecision.IndexOutOfRange:
+                pass.ProgFragment!.SubPrograms[1].KeywordIndices.Add(ushort.MaxValue);
+                break;
+            case ShaderLabKeywordScopeDecision.DuplicateIndex:
+                pass.ProgVertex!.SubPrograms[1].KeywordIndices.Add(0);
+                break;
+        }
+
+        var reports = new List<ShaderLabKeywordScopeDecision>();
+        string source = Write(shader, reportScope: (_, flags, decision) =>
+        {
+            Assert.Null(flags);
+            reports.Add(decision);
+        });
+        Assert.NotEmpty(reports);
+        Assert.All(reports, decision => Assert.Equal(reason, decision));
+        Assert.DoesNotContain("multi_compile_local", source);
+        form.KeywordFlags.Clear();
+        Assert.Equal(Write(shader), source);
+    }
+
+    [Fact]
+    public void ACorruptLaterPassCannotChangeScopeOfAnEarlierDeclaration()
+    {
+        var shader = Binary();
+        var second = Pass(Binary());
+        second.ProgVertex!.SubPrograms[1].KeywordIndices.Add(1);
+        shader.ParsedForm.SubShaders.Add(new() { Passes = [second] });
+        string legacy = ShaderLabWriter.Write(shader);
+        shader.ParsedForm.KeywordFlags = [1];
+        Assert.Equal(legacy, ShaderLabWriter.Write(shader));
+    }
+
+    [Fact]
+    public void SeparateScopesMustStillProveEveryStageCombination()
+    {
+        // Three choices used to cover the fragment-only group. The two scopes
+        // now require four assignments, so KEY must stay bound on both stages.
+        var shader = Fixture(["KEY", "A", "B"], [0, 1, 3, 5], _ => 0, m => m);
+        Pass(shader).ProgVertex!.SubPrograms.RemoveRange(2, 2);
+        shader.ParsedForm.KeywordFlags = [0, 1, 0];
+        var stats = new List<ShaderLabStageStatistics>();
+        string source = Write(shader, stats);
+        Assert.Equal(["#pragma multi_compile _ KEY", "#pragma multi_compile_local_fragment _ A",
+            "#pragma multi_compile_fragment _ B"], Pragmas(source));
+        Assert.Equal(2, stats.Count);
+        Assert.All(stats, stage => Assert.Equal(UnprovenRouting, Assert.Single(stage.Decisions).Disposition));
+        AssertRoutes(shader, source, Enumerable.Range(0, 8));
+    }
+
+    [Theory]
+    [InlineData("FOG_LINEAR", "vertex")]
+    [InlineData("FOG_EXP", "vertex")]
+    [InlineData("FOG_EXP2", "vertex")]
+    [InlineData("VERTEXLIGHT_ON", "vertex")]
+    [InlineData("SHADOWS_SCREEN", "fragment")]
+    [InlineData("SHADOWS_DEPTH", "fragment")]
+    [InlineData("SHADOWS_CUBE", "fragment")]
+    [InlineData("SHADOWS_SOFT", "fragment")]
+    [InlineData("SHADOWS_SHADOWMASK", "fragment")]
+    [InlineData("DIRECTIONAL", "fragment")]
+    [InlineData("POINT", "vertex")]
+    [InlineData("SPOT", "vertex")]
+    [InlineData("POINT_COOKIE", "vertex")]
+    [InlineData("DIRECTIONAL_COOKIE", "fragment")]
+    [InlineData("LIGHTPROBE_SH", "vertex")]
+    [InlineData("LIGHTMAP_ON", "vertex")]
+    [InlineData("DIRLIGHTMAP_COMBINED", "fragment")]
+    [InlineData("DYNAMICLIGHTMAP_ON", "fragment")]
+    [InlineData("LIGHTMAP_SHADOW_MIXING", "fragment")]
+    [InlineData("STEREO_INSTANCING_ON", "vertex")]
+    [InlineData("STEREO_MULTIVIEW_ON", "vertex")]
+    [InlineData("UNITY_SINGLE_PASS_STEREO", "vertex")]
+    [InlineData("INSTANCING_ON", "vertex")]
+    [InlineData("PROCEDURAL_INSTANCING_ON", "vertex")]
+    [InlineData("DOTS_INSTANCING_ON", "vertex")]
+    [InlineData("UNITY_HDR_ON", "fragment")]
+    [InlineData("SOFTPARTICLES_ON", "fragment")]
+    [InlineData("LOD_FADE_CROSSFADE", "fragment")]
+    public void BuiltInCannotBecomeLocalEvenInOneStage(string name, string stage)
+    {
+        var shader = Fixture([name], [0, 1], m => m, m => m);
+        var pass = Pass(shader);
+        (stage == "vertex" ? pass.ProgFragment : pass.ProgVertex)!.SubPrograms.RemoveAt(1);
+        string legacy = Write(shader);
+        shader.ParsedForm.KeywordFlags = [1];
+        var reports = new List<(string, byte?, ShaderLabKeywordScopeDecision)>();
+        string source = Write(shader, reportScope: (key, flags, decision) => reports.Add((key, flags, decision)));
+        Assert.Equal((name, (byte?)1, ShaderLabKeywordScopeDecision.BuiltIn), Assert.Single(reports));
+        Assert.Equal(legacy, source);
+        Assert.Equal([$"#pragma multi_compile_{stage} _ {name}"], Pragmas(source));
+        Assert.Equal([$"#pragma multi_compile _ {name}"], Pragmas(source, false));
+        AssertRoutes(shader, source, [0, 1]);
+    }
+
+    [Fact]
+    public void BuiltInVetoDoesNotDiscardAdjacentMaterialScope()
+    {
+        var shader = Fixture(["SHADOWS_SCREEN", "_CUSTOM", "_OTHER"], [0, 1, 2, 4], m => m, m => m);
+        shader.ParsedForm.KeywordFlags = [1, 1, 1];
+        string source = Write(shader);
+        Assert.Equal(["#pragma multi_compile _ SHADOWS_SCREEN", "#pragma multi_compile_local _ _CUSTOM _OTHER"],
+            Pragmas(source));
+        Assert.Equal(["#pragma multi_compile _ SHADOWS_SCREEN", "#pragma multi_compile_local _ _CUSTOM",
+            "#pragma multi_compile_local _ _OTHER"], Pragmas(source, false));
+        AssertRoutes(shader, source, [0, 1, 2, 3, 4, 5]);
+    }
+
+    [Fact]
+    public void LocalScopePreservesEngineMacroAndUsePass()
+    {
+        var shader = Fixture(["KEY", "UNITY_PASS_FORWARDADD"], [2, 3], m => m, _ => 0);
+        Pass(shader).Tags.Tags.Add(new() { First = "LightMode", Second = "ForwardAdd" });
+        shader.ParsedForm.SubShaders[0].Passes.Add(new() { UseName = "Other/FORWARD" });
+        shader.ParsedForm.KeywordFlags = [1, 1];
+        var reported = new List<string>();
+        string source = Write(shader, reportScope: (name, _, _) => reported.Add(name));
+        Assert.Equal(["KEY"], reported);
+        Assert.Equal(["#pragma multi_compile_local_vertex _ KEY"], Pragmas(source));
+        Assert.Equal(["#pragma multi_compile_local _ KEY"], Pragmas(source, false));
+        Assert.Contains("defined(UNITY_PASS_FORWARDADD)", source);
+        Assert.Contains("UsePass \"Other/FORWARD\"", source);
+    }
+
+    [Fact]
+    public void LocalStageSuffixesPreserveGeometryRoutingCatalogAndSplitFiles()
+    {
+        int[] masks = [7, 5, 6, 4, 3, 1, 2, 0];
+        var shader = GeometryFixture(["VS_KEY", "GS_KEY", "PS_KEY"], masks, 1, 2, 4);
+        ShaderLabDocument Split() => ShaderLabWriter.WriteSplit(shader, "parts",
+            (_, _, _, _, _) => new([Catalog], ShaderLabKeywordLayout.CacheStageGroups));
+        var original = Split();
+        shader.ParsedForm.KeywordFlags = [1, 1, 1];
+        var split = Split();
+        string source = Write(shader);
+        Assert.Equal(["#pragma multi_compile_local_vertex _ VS_KEY", "#pragma multi_compile_local_geometry _ GS_KEY",
+            "#pragma multi_compile_local_fragment _ PS_KEY"], Pragmas(source));
+        Assert.Equal(["#pragma multi_compile_local _ VS_KEY", "#pragma multi_compile_local _ GS_KEY",
+            "#pragma multi_compile_local _ PS_KEY"], Pragmas(source, false));
+        Assert.Equal(Pragmas(source), Pragmas(split.ShaderText));
+        Assert.Equal(Pragmas(source, false), Pragmas(split.ShaderText, false));
+        Assert.Equal(original.ShaderText, split.ShaderText.Replace("multi_compile_local", "multi_compile"));
+        Assert.Equal(24, split.VariantFiles.Count);
+        foreach (var (name, contents) in original.VariantFiles) Assert.Equal(contents, split.VariantFiles[name]);
+        AssertRoutes(shader, source, masks);
+        AssertRoutes(shader, source, masks, d3d: false);
     }
 
     [Fact]
@@ -719,14 +950,16 @@ public sealed partial class ShaderLabVariantTests
 
     // Independent oracle: evaluate generated guards under stage-visible macros,
     // then compare to exact original rows (or the original default for holes).
-    private static void AssertRoutes(UnityShaderMetadata shader, string source, IEnumerable<int> masks)
+    private static void AssertRoutes(UnityShaderMetadata shader, string source, IEnumerable<int> masks, bool d3d = true)
     {
         var names = shader.ParsedForm.KeywordNames;
-        var declarations = Pragmas(source).Select(line => line.Split(' ')).ToArray();
+        var declarations = Pragmas(source, d3d).Select(line => line.Split(' ')).ToArray();
         Assert.Equal(names.Order(), declarations.SelectMany(parts => parts.Skip(3)).Order());
         foreach (var (stage, slot) in Pass(shader).EnumerateProgramSlots())
         {
-            var visible = declarations.Where(p => p[1] == "multi_compile" || p[1] == "multi_compile_" + stage.ToLowerInvariant())
+            string suffix = "_" + stage.ToLowerInvariant();
+            var visible = declarations.Where(p => p[1] is "multi_compile" or "multi_compile_local"
+                    || p[1].EndsWith(suffix, StringComparison.Ordinal))
                 .SelectMany(p => p.Skip(3)).ToHashSet();
             var universe = slot.SubPrograms.SelectMany(p => p.KeywordIndices).Distinct().ToArray();
             var fallback = slot.SubPrograms.FirstOrDefault(p => p.KeywordIndices.Count == 0) ?? slot.SubPrograms.First();

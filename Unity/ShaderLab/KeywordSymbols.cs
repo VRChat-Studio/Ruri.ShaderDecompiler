@@ -17,6 +17,11 @@ namespace Ruri.ShaderTools.Unity.ShaderLab;
 /// </summary>
 internal static class KeywordSymbols
 {
+    internal static bool IsStageProtected(string name)
+        => name.StartsWith("UNITY_", StringComparison.Ordinal) || name.StartsWith("SHADER_", StringComparison.Ordinal)
+            || name.Contains("STEREO", StringComparison.Ordinal) || name.Contains("INSTANCING", StringComparison.Ordinal)
+            || name.StartsWith("XR_", StringComparison.Ordinal) || name.StartsWith("VR_", StringComparison.Ordinal);
+
     /// <summary>
     /// A condition matching exactly the variants whose keyword set is
     /// <paramref name="activeIndices"/>, over <paramref name="universe"/>.

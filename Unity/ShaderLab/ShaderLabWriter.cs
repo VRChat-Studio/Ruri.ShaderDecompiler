@@ -24,6 +24,27 @@ public sealed record ShaderLabPassDirectives(IEnumerable<string> Annotations, Sh
 
     /// <summary>Optional per-pass observer in pipeline order (VS, optional GS, FS).</summary>
     public Action<ShaderLabStageStatistics>? ReportStageStatistics { get; init; }
+
+    /// <summary>Once per declared keyword in this pass, before grouping. Reports the symbol,
+    /// raw flags (null without a trustworthy mapping) and scope decision.</summary>
+    public Action<string, byte?, ShaderLabKeywordScopeDecision>? ReportKeywordScope { get; init; }
+}
+
+/// <summary>Only Local emits a non-overridable keyword. All fallback reasons preserve global scope.</summary>
+public enum ShaderLabKeywordScopeDecision
+{
+    Global,
+    Local,
+    LegacyNames,
+    MissingFlags,
+    LengthMismatch,
+    InvalidName,
+    DuplicateName,
+    IndexOutOfRange,
+    DuplicateIndex,
+    UnknownFlags,
+    Dynamic,
+    BuiltIn,
 }
 
 /// <summary>
@@ -128,9 +149,10 @@ public static class ShaderLabWriter
 
         WriteProperties(writer, metadata.ParsedForm.PropInfo);
 
+        var scopes = new KeywordScopes(metadata.ParsedForm);
         for (int subShaderIndex = 0; subShaderIndex < metadata.ParsedForm.SubShaders.Count; subShaderIndex++)
         {
-            WriteSubShader(writer, metadata, metadata.ParsedForm.SubShaders[subShaderIndex], subShaderIndex, variants, passOptions);
+            WriteSubShader(writer, scopes, metadata.ParsedForm.SubShaders[subShaderIndex], subShaderIndex, variants, passOptions);
         }
 
         if (!string.IsNullOrWhiteSpace(metadata.ParsedForm.FallbackName))
@@ -200,7 +222,7 @@ public static class ShaderLabWriter
 
     private static void WriteSubShader(
         IndentedWriter writer,
-        UnityShaderMetadata metadata,
+        KeywordScopes scopes,
         UnitySerializedSubShader subShader,
         int subShaderIndex,
         VariantFileSet variants,
@@ -217,7 +239,7 @@ public static class ShaderLabWriter
 
         for (int passIndex = 0; passIndex < subShader.Passes.Count; passIndex++)
         {
-            WritePass(writer, metadata, subShader, subShader.Passes[passIndex], subShaderIndex, passIndex, variants, passOptions);
+            WritePass(writer, scopes, subShader, subShader.Passes[passIndex], subShaderIndex, passIndex, variants, passOptions);
         }
 
         writer.Unindent();
@@ -226,7 +248,7 @@ public static class ShaderLabWriter
 
     private static void WritePass(
         IndentedWriter writer,
-        UnityShaderMetadata metadata,
+        KeywordScopes scopes,
         UnitySerializedSubShader subShader,
         UnitySerializedPass pass,
         int subShaderIndex,
@@ -271,7 +293,7 @@ public static class ShaderLabWriter
 
         if (HasAnyProgram(pass))
         {
-            VariantChainWriter.WriteProgram(writer, metadata.ParsedForm.KeywordNames, pass, subShaderIndex, passIndex, variants,
+            VariantChainWriter.WriteProgram(writer, scopes, pass, subShaderIndex, passIndex, variants,
                 ShaderLabDeclarations.EnginePassKeyword(subShaderTags.Concat(stateTags).Concat(passTags)), passOptions);
         }
 

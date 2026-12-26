@@ -71,7 +71,7 @@ internal static class VariantEquivalenceAnalyzer
             // Previously even a GS-local group was declared on all stages.
             // Check the two stages that would lose visibility of its macros.
             var local = groups.Where(g => g.StageMask == Geometry).SelectMany(g => g.Keywords).ToArray();
-            if (local.Any(IsProtected)) return Skip(ProtectedKeyword);
+            if (local.Any(KeywordSymbols.IsStageProtected)) return Skip(ProtectedKeyword);
             if (local.Length > 0 && (stages[0].DependsOn(local) || stages[2].DependsOn(local)))
                 return Skip(MacroDependency);
             if (!LegacyDx11GeometryInterfaceLinker.ValidateForScoping(families))
@@ -398,7 +398,7 @@ internal static class VariantEquivalenceAnalyzer
 
         public ShaderLabKeywordDisposition Check(Dimension dimension)
         {
-            if (dimension.Names.Any(IsProtected)) return ProtectedKeyword;
+            if (dimension.Names.Any(KeywordSymbols.IsStageProtected)) return ProtectedKeyword;
             if (Count % dimension.States != 0) return IncompleteCoverage;
             if (DependsOn(dimension.Names)) return MacroDependency;
             return Project(dimension.Indices, dimension.States);
@@ -434,11 +434,6 @@ internal static class VariantEquivalenceAnalyzer
             return buckets.Values.All(bucket => bucket.Count == states) ? RemovedFromStage : IncompleteCoverage;
         }
     }
-
-    private static bool IsProtected(string name)
-        => name.StartsWith("UNITY_", StringComparison.Ordinal) || name.StartsWith("SHADER_", StringComparison.Ordinal)
-            || name.Contains("STEREO", StringComparison.Ordinal) || name.Contains("INSTANCING", StringComparison.Ordinal)
-            || name.StartsWith("XR_", StringComparison.Ordinal) || name.StartsWith("VR_", StringComparison.Ordinal);
 
     private static bool ContainsIdentifier(ReadOnlySpan<char> body, string name)
     {

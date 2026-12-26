@@ -46,11 +46,23 @@ public sealed class UnityPPtr
     public long PathID { get; set; }
 }
 
+/// <summary>Unity 2022.3.22f1 SerializedShader.m_KeywordFlags, indexed by m_KeywordNames.</summary>
+[Flags]
+public enum SerializedKeywordFlags : byte
+{
+    None = 0,
+    /// <summary>Cannot be overridden by a global keyword of the same name.</summary>
+    Local = 0x01,
+    /// <summary>Dynamic branching, independent of whether a material toggles a variant at runtime.</summary>
+    Dynamic = 0x02,
+}
+
 public sealed class UnitySerializedShader
 {
     public UnitySerializedProperties PropInfo { get; set; } = new();
     public List<UnitySerializedSubShader> SubShaders { get; set; } = new();
     public List<string> KeywordNames { get; set; } = new();
+    /// <summary>Raw <see cref="SerializedKeywordFlags"/> bytes. An empty list carries no scope information.</summary>
     public List<byte> KeywordFlags { get; set; } = new();
     public string Name { get; set; } = string.Empty;
     public string CustomEditorName { get; set; } = string.Empty;

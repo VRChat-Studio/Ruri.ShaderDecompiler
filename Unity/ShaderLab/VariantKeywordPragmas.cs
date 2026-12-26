@@ -2,14 +2,24 @@ namespace Ruri.ShaderTools.Unity.ShaderLab;
 
 internal static class VariantKeywordPragmas
 {
-    internal sealed record KeywordGroup(int StageMask, List<string> Keywords);
+    internal sealed record KeywordGroup(int StageMask, bool IsLocal, List<string> Keywords);
 
-    public static void Write(IndentedWriter writer, UnitySerializedPass pass, List<string> names,
+    private static string Pragma(bool isLocal, string stageSuffix, string keywords)
+        => $"#pragma multi_compile{(isLocal ? "_local" : "")}{stageSuffix} _ {keywords}";
+
+    public static void Write(IndentedWriter writer, UnitySerializedPass pass, List<string> names, KeywordScopes scopes,
         List<string> passKeywords, string? engineKeyword, ShaderLabPassDirectives? directives, bool commentsOnly)
     {
         var layout = directives?.KeywordLayout ?? ShaderLabKeywordLayout.Independent;
-        var keywords = passKeywords.Where(keyword => keyword != engineKeyword).ToArray();
-        var independent = keywords.Select(keyword => $"#pragma multi_compile _ {keyword}").ToArray();
+        // Resolve once, so even a failed grouping proof and the non-D3D11 branch
+        // keep the same global override semantics as the optimized declarations.
+        var keywords = passKeywords.Where(name => name != engineKeyword).Select(name =>
+        {
+            var decision = scopes.Resolve(name, out byte? flags);
+            directives?.ReportKeywordScope?.Invoke(name, flags, decision);
+            return (Name: name, IsLocal: decision == ShaderLabKeywordScopeDecision.Local);
+        }).ToArray();
+        var independent = keywords.Select(keyword => Pragma(keyword.IsLocal, "", keyword.Name)).ToArray();
         if (layout == ShaderLabKeywordLayout.Independent || keywords.Length == 0)
         {
             WriteLines(independent);
@@ -26,8 +36,8 @@ internal static class VariantKeywordPragmas
             return;
         }
 
-        var stageMasks = keywords.ToDictionary(keyword => keyword, _ => 0, StringComparer.Ordinal);
-        var cooccurrence = keywords.ToDictionary(keyword => keyword, _ => new HashSet<string>(StringComparer.Ordinal),
+        var stageMasks = keywords.ToDictionary(keyword => keyword.Name, _ => 0, StringComparer.Ordinal);
+        var cooccurrence = keywords.ToDictionary(keyword => keyword.Name, _ => new HashSet<string>(StringComparer.Ordinal),
             StringComparer.Ordinal);
         for (int stageIndex = 0; stageIndex < stages.Length; stageIndex++)
         {
@@ -43,13 +53,13 @@ internal static class VariantKeywordPragmas
         }
 
         var groups = new List<KeywordGroup>();
-        foreach (string keyword in keywords)
+        foreach (var (keyword, isLocal) in keywords)
         {
             int mask = stageMasks[keyword];
-            var group = groups.FirstOrDefault(group => group.StageMask == mask
+            var group = groups.FirstOrDefault(group => group.StageMask == mask && group.IsLocal == isLocal
                 && !group.Keywords.Any(cooccurrence[keyword].Contains));
             if (group is null)
-                groups.Add(new(mask, [keyword]));
+                groups.Add(new(mask, isLocal, [keyword]));
             else
                 group.Keywords.Add(keyword);
         }
@@ -80,7 +90,7 @@ internal static class VariantKeywordPragmas
                 VariantEquivalenceAnalyzer.Geometry when geometryScoped => "_geometry",
                 _ => "",
             };
-            return $"#pragma multi_compile{suffix} _ {string.Join(' ', group.Keywords)}";
+            return Pragma(group.IsLocal, suffix, string.Join(' ', group.Keywords));
         }).ToArray();
         if (restored.SequenceEqual(independent))
         {

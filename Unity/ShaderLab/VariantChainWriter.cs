@@ -24,7 +24,7 @@ internal static class VariantChainWriter
 {
     public static void WriteProgram(
         IndentedWriter writer,
-        List<string> keywordNames,
+        KeywordScopes scopes,
         UnitySerializedPass pass,
         int subShaderIndex,
         int passIndex,
@@ -59,7 +59,7 @@ internal static class VariantChainWriter
         // declares and what a condition tests have to be the same symbol: resolving them
         // separately declared `KEYWORD_28` and then tested `_MRT`, so no branch of the chain
         // could ever be taken and every variant fell through to the catch-all.
-        List<string> names = EffectiveKeywordNames(keywordNames, pass);
+        List<string> names = EffectiveKeywordNames(scopes.Names, pass);
 
         var keywords = KeywordSymbols.ForPass(names, pass);
         string? usedEngineKeyword = enginePassKeyword is not null && keywords.Contains(enginePassKeyword) ? enginePassKeyword : null;
@@ -75,7 +75,7 @@ internal static class VariantChainWriter
                 writer.Line(line);
             }
         }
-        VariantKeywordPragmas.Write(writer, pass, names, keywords, usedEngineKeyword, directives, commentsOnly);
+        VariantKeywordPragmas.Write(writer, pass, names, scopes, keywords, usedEngineKeyword, directives, commentsOnly);
 
         writer.Blank();
 

@@ -20,6 +20,12 @@
 
 ---
 
+## ShaderLab 关键字作用域
+
+宿主可按 `ParsedForm.KeywordNames` 的索引顺序传入 `KeywordFlags` 原始字节。按 Unity 2022.3.22f1 的格式，只有静态 local（`0x01`）使用 `multi_compile_local`。带 Dynamic 位（`0x02`）、未知高位或属于引擎控制的关键字沿用全局声明。名称表缺失、标志表缺失或长度不符、名称无效或重复、变体索引越界或行内重复时，整个 Shader 沿用原有作用域。
+
+所有布局和平台分支使用同一作用域判定。D3D11 的互斥组按作用域分开，阶段后缀放在 `_local` 之后。为保留跨包 `UsePass` 和材质运行时切换需要的变体，写出器不自动生成 `shader_feature`。可设置 `ShaderLabPassDirectives.ReportKeywordScope` 查看每个声明的名称、原始标志和判定原因。无法可靠映射标志时回调中的字节为 `null`。
+
 ## D3D11 变体编译成本
 
 使用 `ShaderLabKeywordLayout.CacheStageGroups` 时，VS → FS 和 VS → GS → FS 可按阶段缩小共享关键字的作用范围。只有通过路由、覆盖与程序等价检查的组才参与分配。默认以各阶段 HLSL 正文平均长度与 Vertex 的比值估算相对成本，Fragment 限于 4 到 8，Geometry 限于 1 到 8。调用方可以在 `ShaderLabPassOptions` 回调中按 Pass 提供实测数据。
