@@ -35,6 +35,10 @@ public sealed class ShaderLabVariantTests
 
     private static UnitySerializedPass Pass(UnityShaderMetadata shader) => shader.ParsedForm.SubShaders.Single().Passes.Single();
     private static UnityShaderMetadata Binary() => Fixture(["KEY"], [0, 1], mask => mask, _ => 0);
+    private static int[] LightMasks(int states, params int[] modes)
+        => [.. from mode in modes
+               from light in Enumerable.Range(0, states)
+               select mode | (light == 0 ? 0 : 1 << (light - 1))];
 
     private static string Write(UnityShaderMetadata shader, List<ShaderLabStageStatistics>? stats = null,
         ShaderLabKeywordLayout layout = ShaderLabKeywordLayout.CacheStageGroups, string annotation = Catalog)
@@ -92,23 +96,88 @@ public sealed class ShaderLabVariantTests
     }
 
     [Fact]
-    public void AllEquivalentDimensionsStayBoundOnceAndBalanceAcrossStages()
+    public void EquivalentTogglesStayBoundOnceAndFavorCheaperVertexCompiles()
     {
         var shader = Fixture(["FIRST", "SECOND"], [0, 1, 2, 3], _ => 1, _ => 2);
         var stats = new List<ShaderLabStageStatistics>();
         string source = Write(shader, stats);
-        Assert.Equal(["#pragma multi_compile_vertex _ FIRST", "#pragma multi_compile_fragment _ SECOND"], Pragmas(source));
+        Assert.Equal(["#pragma multi_compile_vertex _ FIRST", "#pragma multi_compile_vertex _ SECOND"], Pragmas(source));
         Assert.Equal(["Vertex", "Fragment"], stats.Select(s => s.Stage));
+        Assert.Equal([4, 1], stats.Select(s => s.ProjectedVariants));
         Assert.All(stats, stage =>
         {
             Assert.Equal(4, stage.OriginalVariants);
             Assert.Equal(1, stage.DistinctPrograms);
-            Assert.Equal(2, stage.ProjectedVariants);
-            Assert.Contains(stage.Decisions, d => d.Disposition == KeptForKeywordSpace);
-            Assert.Contains(stage.Decisions, d => d.Disposition == RemovedFromStage);
+            Assert.All(stage.Decisions, d => Assert.Equal(
+                stage.Stage == "Vertex" ? KeptForKeywordSpace : RemovedFromStage, d.Disposition));
         });
         AssertRoutes(shader, source, [0, 1, 2, 3]);
         Assert.Equal(source, Write(shader));
+    }
+
+    [Fact]
+    public void ExpensiveSharedDimensionStaysOnVertexEvenWithTwiceAsManyVertexRows()
+    {
+        string[] names = [.. Enumerable.Range(1, 12).Select(i => $"LIGHT_{i}"), "VS_LOCAL"];
+        const int local = 1 << 12;
+        int[] masks = LightMasks(13, 0, local);
+        var shader = Fixture(names, masks, m => m & local, _ => 0);
+        Pass(shader).ProgFragment!.SubPrograms.RemoveRange(13, 13);
+        var stats = new List<ShaderLabStageStatistics>();
+        string source = Write(shader, stats);
+        Assert.Equal([26, 1], stats.Select(s => s.ProjectedVariants));
+        Assert.All(Pragmas(source), line => Assert.StartsWith("#pragma multi_compile_vertex ", line));
+        AssertRoutes(shader, source, masks);
+    }
+
+    [Fact]
+    public void ExactSearchBeatsWeightedGreedyWithoutDroppingAnyKeyword()
+    {
+        // State counts 3, 3, 2, 2. Greedy gives 9 + 4*4 = 25, optimum is 12 + 4*3 = 24.
+        int[] masks = [.. from a in new[] { 0, 1, 2 }
+                          from b in new[] { 0, 4, 8 }
+                          from c in new[] { 0, 16, 32, 48 }
+                          select a | b | c];
+        var shader = Fixture(["A1", "A2", "B1", "B2", "C", "D"], masks, _ => 1, _ => 2);
+        var stats = new List<ShaderLabStageStatistics>();
+        string source = Write(shader, stats);
+        Assert.Equal([12, 3], stats.Select(s => s.ProjectedVariants));
+        Assert.Single(Pragmas(source), line => line.StartsWith("#pragma multi_compile_fragment "));
+        AssertRoutes(shader, source, masks);
+        Assert.Equal(source, Write(shader));
+    }
+
+    [Fact]
+    public void ForcedVertexGroupsArePricedBeforeInterchangeableGroups()
+    {
+        int[] masks = [0, 1, 2, 4, 8, 16, 17, 18, 20, 24];
+        var shader = Fixture(["A", "B", "C", "D", "TOGGLE"], masks, m => m & 15, _ => 0);
+        var stats = new List<ShaderLabStageStatistics>();
+        string source = Write(shader, stats);
+        // Once the five-state group is VS-only, 5 + 4*2 costs less than 10 + 4*1.
+        Assert.Equal(["#pragma multi_compile_vertex _ A B C D", "#pragma multi_compile_fragment _ TOGGLE"], Pragmas(source));
+        Assert.Equal([5, 2], stats.Select(s => s.ProjectedVariants));
+        AssertRoutes(shader, source, masks);
+    }
+
+    [Fact]
+    public void LargeSearchUsesWeightedLargestFirstAndReturnsOriginalGroupOrder()
+    {
+        // Exercise the planner without emitting two 53,248-row shader stages.
+        int[] states = [.. Enumerable.Repeat(2, 12), 13];
+        const int count = 13 * 4096;
+        var keep = VariantEquivalenceAnalyzer.ChooseVertexBindings(count, count, states);
+        Assert.Equal(states.Length, keep.Length);
+        Assert.True(keep[^1]);
+        Assert.Equal(5, keep[..12].Count(onVertex => onVertex));
+        Assert.Equal(keep, VariantEquivalenceAnalyzer.ChooseVertexBindings(count, count, states));
+    }
+
+    [Fact]
+    public void WeightedCostUsesWideArithmeticAndBreaksTiesInFavorOfFewerFragments()
+    {
+        // Both plans cost 2,400,000,000, beyond the signed 32-bit range.
+        Assert.True(Assert.Single(VariantEquivalenceAnalyzer.ChooseVertexBindings(1_600_000_000, 400_000_000, [2])));
     }
 
     [Fact]
@@ -128,9 +197,7 @@ public sealed class ShaderLabVariantTests
     {
         string[] names = [.. Enumerable.Range(1, states - 1).Select(i => $"LIGHT_{i}"), "MODE_A", "MODE_B"];
         int modeA = 1 << (states - 1), modeB = 1 << states;
-        int[] masks = [.. from mode in new[] { 0, modeA, modeB }
-                          from light in Enumerable.Range(0, states)
-                          select mode | (light == 0 ? 0 : 1 << (light - 1))];
+        int[] masks = LightMasks(states, 0, modeA, modeB);
         var shader = Fixture(names, masks, m => m, m => m & (modeA | modeB));
         var stats = new List<ShaderLabStageStatistics>();
         string source = Write(shader, stats);
@@ -153,6 +220,52 @@ public sealed class ShaderLabVariantTests
         Assert.Contains("#pragma multi_compile _ KEY_A", Pragmas(source));
         Assert.Equal(IncompleteCoverage, stats[1].Decisions[0].Disposition);
         AssertRoutes(shader, source, [0, 1, 2, 3, 4, 5]);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ExclusiveLocalModesGiveThreeLegalAssignmentsPerSharedFamily(bool fragmentLocal)
+    {
+        string[] names = [.. Enumerable.Range(1, 12).Select(i => $"LIGHT_{i}"), "LOCAL_A", "LOCAL_B"];
+        const int a = 1 << 12, b = 1 << 13;
+        int[] masks = LightMasks(13, 0, a, b);
+        var shader = Fixture(names, masks, m => fragmentLocal ? m : m & (a | b), m => fragmentLocal ? m & (a | b) : m);
+        var pass = Pass(shader);
+        (fragmentLocal ? pass.ProgVertex : pass.ProgFragment)!.SubPrograms.RemoveRange(13, 26);
+        // A linker without the D3D11 pragma groups must still require four local assignments.
+        Assert.Null(LegacyDx11VariantRouting.ProveVariantFamilies(shader.ParsedForm.KeywordNames, pass));
+        var stats = new List<ShaderLabStageStatistics>();
+        string source = Write(shader, stats);
+        var local = stats[fragmentLocal ? 1 : 0];
+        Assert.Equal(39, local.OriginalVariants);
+        Assert.Equal(3, local.ProjectedVariants);
+        Assert.Equal(3, local.DistinctPrograms);
+        Assert.Equal(RemovedFromStage, Assert.Single(local.Decisions).Disposition);
+        string suffix = fragmentLocal ? "fragment" : "vertex";
+        Assert.Contains($"#pragma multi_compile_{suffix} _ LOCAL_A LOCAL_B", Pragmas(source));
+        Assert.Equal(names.Length, Pragmas(source, false).Length);
+        AssertRoutes(shader, source, masks);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void LocalGroupProductRequiresEveryLegalNonDefaultAssignment(bool complete)
+    {
+        int[] masks = [.. from key in new[] { 0, 1 }
+                          from mode in new[] { 0, 2, 4 }
+                          from toggle in new[] { 0, 8 }
+                          select key | mode | toggle];
+        var shader = Fixture(["KEY", "MODE_A", "MODE_B", "TOGGLE"], masks, _ => 0, m => m);
+        var pass = Pass(shader);
+        pass.ProgVertex!.SubPrograms.RemoveAll(row => row.KeywordIndices.Any(i => i != 0));
+        if (!complete) pass.ProgFragment!.SubPrograms.RemoveAt(masks.Length - 1);
+        var stats = new List<ShaderLabStageStatistics>();
+        string source = Write(shader, stats);
+        Assert.Equal(complete ? RemovedFromStage : UnprovenRouting, Assert.Single(stats[0].Decisions).Disposition);
+        Assert.Equal(complete ? "#pragma multi_compile_fragment _ KEY" : "#pragma multi_compile _ KEY", Pragmas(source)[0]);
+        AssertRoutes(shader, source, masks);
     }
 
     [Fact]
@@ -236,6 +349,32 @@ public sealed class ShaderLabVariantTests
     }
 
     [Theory]
+    [InlineData(false, true, 5, false)]
+    [InlineData(false, true, null, false)]
+    [InlineData(true, false, 5, false)]
+    [InlineData(false, true, 4, true)]
+    [InlineData(false, false, 5, true)]
+    public void PartialConstantBuffersRequireMatchingParameterBlobs(
+        bool partialCommon, bool partialRow, int? secondBlob, bool equivalent)
+    {
+        var shader = Binary();
+        var stage = Pass(shader).ProgFragment!;
+        stage.CommonParameters.ConstantBufferParameters.Add(new() { Name = "Common", IsPartialCB = partialCommon });
+        foreach (var row in stage.SubPrograms)
+        {
+            row.Parameters.ConstantBufferParameters = [
+                new() { Name = "Full", Size = 16 }, new() { Name = "Other", Size = 32, IsPartialCB = partialRow }];
+        }
+        stage.SubPrograms[0].ParameterBlobIndex = 4;
+        stage.SubPrograms[1].ParameterBlobIndex = (uint?)secondBlob;
+        var stats = new List<ShaderLabStageStatistics>();
+        string source = Write(shader, stats);
+        Assert.Equal(equivalent ? "#pragma multi_compile_vertex _ KEY" : "#pragma multi_compile _ KEY", Assert.Single(Pragmas(source)));
+        Assert.Equal(equivalent ? 1 : 2, stats[1].DistinctPrograms);
+        Assert.Equal(equivalent ? RemovedFromStage : DifferentPrograms, Assert.Single(stats[1].Decisions).Disposition);
+    }
+
+    [Theory]
     [InlineData("DuplicateRow")]
     [InlineData("DuplicateIndex")]
     [InlineData("MissingHlsl")]
@@ -301,6 +440,44 @@ public sealed class ShaderLabVariantTests
     }
 
     [Fact]
+    public void ExcludedEngineMacroRemainsAnIndependentLocalIndexForRouting()
+    {
+        var shader = Fixture(["KEY", "UNITY_PASS_FORWARDADD", "A", "B"], [0, 3, 7, 11], _ => 0, m => m);
+        var pass = Pass(shader);
+        pass.Tags.Tags.Add(new() { First = "LightMode", Second = "ForwardAdd" });
+        pass.ProgVertex!.SubPrograms.RemoveRange(2, 2);
+        pass.ProgVertex.SubPrograms[1].KeywordIndices.Remove(1);
+        // KEY has all three local choices but only with the engine macro enabled.
+        var stats = new List<ShaderLabStageStatistics>();
+        string source = Write(shader, stats);
+        Assert.Equal(["#pragma multi_compile _ KEY", "#pragma multi_compile_fragment _ A B"], Pragmas(source));
+        Assert.All(stats, s => Assert.Equal(UnprovenRouting, Assert.Single(s.Decisions).Disposition));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ManyLocalKeywordsUseActualGroupSizesWithoutOverflow(bool exclusive)
+    {
+        var shader = Fixture(["KEY"], [0, 1], _ => 0, m => m);
+        var rows = Pass(shader).ProgFragment!.SubPrograms;
+        for (ushort i = 1; i <= 32; i++)
+        {
+            shader.ParsedForm.KeywordNames.Add($"LOCAL_{i}");
+            if (exclusive)
+                rows.Add(new() { Success = true, KeywordIndices = [0, i], SourceCode = rows[1].SourceCode });
+            else
+                rows[1].KeywordIndices.Add(i);
+        }
+        // One 33-state local group is complete. 32 co-occurring toggles would
+        // require 2^32 rows, so the proof must fail without wrapping or throwing.
+        var stats = new List<ShaderLabStageStatistics>();
+        string source = Write(shader, stats);
+        Assert.Equal(exclusive ? RemovedFromStage : UnprovenRouting, Assert.Single(stats[0].Decisions).Disposition);
+        Assert.Equal(exclusive ? "#pragma multi_compile_fragment _ KEY" : "#pragma multi_compile _ KEY", Pragmas(source)[0]);
+    }
+
+    [Fact]
     public void LegacyNameTableAndEngineMacroRemainInOriginalRouting()
     {
         var shader = Fixture(["KEY", "UNITY_PASS_FORWARDADD"], [2, 3], m => m, _ => 0);
@@ -325,6 +502,25 @@ public sealed class ShaderLabVariantTests
     {
         var shader = Fixture([name], [0, 1], _ => 0, _ => 0);
         Assert.Equal(["#pragma multi_compile _ " + name], Pragmas(Write(shader)));
+    }
+
+    [Theory]
+    [InlineData("Vertex")]
+    [InlineData("Fragment")]
+    public void LineNumberInOneStagePreventsTheOtherFromMovingInlineBodies(string stage)
+    {
+        var shader = Fixture(["KEY"], [0, 1], _ => 0, _ => 1);
+        var row = Pass(shader).GetProgramSlot(stage)!.SubPrograms[1];
+        row.SourceCode = "static const int line = __LINE__;\n" + row.SourceCode;
+        var stats = new List<ShaderLabStageStatistics>();
+        string source = Write(shader, stats);
+        Assert.Equal(Write(shader, layout: ShaderLabKeywordLayout.Independent), source);
+        Assert.Equal(2, stats.Count);
+        Assert.All(stats, st =>
+        {
+            Assert.Equal(MacroDependency, Assert.Single(st.Decisions).Disposition);
+            Assert.Equal(st.OriginalVariants, st.ProjectedVariants);
+        });
     }
 
     [Theory]

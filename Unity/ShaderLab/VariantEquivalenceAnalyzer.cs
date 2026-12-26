@@ -31,11 +31,23 @@ internal static class VariantEquivalenceAnalyzer
             .Select(pair => new Dimension(pair.index, pair.group.Keywords.ToArray(),
                 pair.group.Keywords.Select(name => indices[name]).ToHashSet())).ToArray();
 
+        // Scoping either stage can introduce the D3D11 pragma wrapper and move
+        // every inline body in this pass, even those of the untouched stage.
+        var rows = pass.ProgVertex.SubPrograms.Concat(pass.ProgFragment.SubPrograms);
+        if (rows.Any(row => row.SourceCode?.Contains("__LINE__", StringComparison.Ordinal) == true))
+        {
+            Skip(MacroDependency);
+            return;
+        }
+
+        IEnumerable<int> LocalGroupSizes(int stage)
+            => groups.Where(group => group.StageMask == stage).Select(group => group.Keywords.Count);
+
         // Reject ambiguous conditions and passes that might rely on the external
         // build filter to supply a partner for an otherwise missing projection.
-        if (pass.ProgVertex.SubPrograms.Concat(pass.ProgFragment.SubPrograms)
-                .Any(p => p.KeywordIndices.Distinct().Count() != p.KeywordIndices.Count)
-            || LegacyDx11VariantRouting.ProveFamilies(names, vertex, fragment) is null)
+        if (rows.Any(p => p.KeywordIndices.Distinct().Count() != p.KeywordIndices.Count)
+            || LegacyDx11VariantRouting.ProveFamilies(names, vertex, fragment,
+                LocalGroupSizes(Vertex), LocalGroupSizes(Fragment)) is null)
         {
             Skip(UnprovenRouting);
             return;
@@ -64,19 +76,22 @@ internal static class VariantEquivalenceAnalyzer
                 fragmentCount /= dimensions[i].States;
         }
 
-        // A catalog keyword must still exist in shader.keywordSpace. Keep each
-        // interchangeable group on one stage, balancing the remaining row counts.
-        foreach (int i in interchangeable.OrderByDescending(i => dimensions[i].States))
+        // Keep each interchangeable group bound on exactly one stage. Price the
+        // remaining choices after accounting for all forced stage assignments.
+        bool[] keepOnVertex = ChooseVertexBindings(vertexCount, fragmentCount,
+            interchangeable.Select(i => dimensions[i].States).ToArray());
+        for (int j = 0; j < interchangeable.Count; j++)
         {
-            if (vertexCount > fragmentCount)
-            {
-                f[i] = KeptForKeywordSpace;
-                vertexCount /= dimensions[i].States;
-            }
-            else
+            int i = interchangeable[j];
+            if (keepOnVertex[j])
             {
                 v[i] = KeptForKeywordSpace;
                 fragmentCount /= dimensions[i].States;
+            }
+            else
+            {
+                f[i] = KeptForKeywordSpace;
+                vertexCount /= dimensions[i].States;
             }
         }
 
@@ -110,6 +125,48 @@ internal static class VariantEquivalenceAnalyzer
                 new ShaderLabKeywordDecision(Array.AsReadOnly(d.Names), decisions[i])).ToArray()));
     }
 
+    // Relative compile costs are a heuristic. Both input counts still include
+    // every interchangeable dimension. Keeping a group on VS divides the PS count.
+    internal static bool[] ChooseVertexBindings(int vertexCount, int fragmentCount, int[] states)
+    {
+        const long FragmentWeight = 4;
+        const int ExactLimit = 12;
+        var keep = new bool[states.Length];
+        if (states.Length > ExactLimit)
+        {
+            // Make the largest decisions first, removing each group from the
+            // currently more expensive stage. Stable ordering breaks size ties.
+            foreach (int i in Enumerable.Range(0, states.Length).OrderByDescending(i => states[i]))
+            {
+                keep[i] = vertexCount <= FragmentWeight * fragmentCount;
+                if (keep[i]) fragmentCount /= states[i];
+                else vertexCount /= states[i];
+            }
+            return keep;
+        }
+
+        long bestCost = long.MaxValue;
+        int bestMask = 0, bestFragments = int.MaxValue;
+        for (int mask = 0; mask < (1 << states.Length); mask++)
+        {
+            int vs = vertexCount, ps = fragmentCount;
+            for (int i = 0; i < states.Length; i++)
+            {
+                if ((mask & (1 << i)) != 0) ps /= states[i];
+                else vs /= states[i];
+            }
+            long cost = vs + FragmentWeight * ps;
+            if (cost < bestCost || (cost == bestCost && ps < bestFragments))
+            {
+                bestCost = cost;
+                bestFragments = ps;
+                bestMask = mask;
+            }
+        }
+        for (int i = 0; i < keep.Length; i++) keep[i] = (bestMask & (1 << i)) != 0;
+        return keep;
+    }
+
     private readonly record struct Layout(byte[] Bytes)
     {
         public bool Equals(Layout other) => Bytes.AsSpan().SequenceEqual(other.Bytes);
@@ -140,6 +197,7 @@ internal static class VariantEquivalenceAnalyzer
                 // Common parameters are identical by construction within this slot.
                 // Require them to be readable, then compare every per-row layout.
                 writer.EncodeSymbols(program.CommonParameters);
+                bool partialCommon = program.CommonParameters.ConstantBufferParameters.Any(cb => cb.IsPartialCB);
                 foreach (var row in program.SubPrograms)
                 {
                     if (!row.Success || !string.Equals(row.SourceLanguage, "hlsl", StringComparison.OrdinalIgnoreCase)
@@ -151,13 +209,14 @@ internal static class VariantEquivalenceAnalyzer
                     string body = TextLines.TrimTrailingWhitespace(row.SourceCode);
                     var parameters = row.Parameters;
                     var layout = new Layout(writer.EncodeSymbols(parameters).ToArray());
-                    // An empty table may be a placeholder for an external parameter
-                    // blob. Never infer that two unresolved blobs have the same layout.
+                    // Empty tables and partial constant buffers can leave layout
+                    // information in an external blob, even with other bindings present.
                     bool empty = parameters.GetResourceBindingCount() == 0 && parameters.ConstantBufferParameters.Count == 0
                         && parameters.VectorParameters.Count == 0 && parameters.MatrixParameters.Count == 0
                         && parameters.DescriptorSetParameters.Count == 0;
+                    bool unresolved = empty || partialCommon || parameters.ConstantBufferParameters.Any(cb => cb.IsPartialCB);
                     var key = new ProgramKey(body, row.GpuProgramType, row.ShaderHardwareTier, row.ShaderRequirements,
-                        row.SourceFileExtension, layout, empty ? row.ParameterBlobIndex : null);
+                        row.SourceFileExtension, layout, unresolved ? row.ParameterBlobIndex : null);
                     if (!programs.TryGetValue(key, out int id))
                     {
                         programs.Add(key, id = programs.Count);
@@ -180,7 +239,7 @@ internal static class VariantEquivalenceAnalyzer
             if (dimension.Names.Any(IsProtected)) return ProtectedKeyword;
             if (Count % dimension.States != 0) return IncompleteCoverage;
             if (_bodies.Any(body => body.Contains('#') || body.Contains('\\')
-                || body.Contains("__FILE__", StringComparison.Ordinal) || body.Contains("__LINE__", StringComparison.Ordinal)
+                || body.Contains("__FILE__", StringComparison.Ordinal)
                 || dimension.Names.Any(name => ContainsIdentifier(body, name))))
                 return MacroDependency;
             return Project(dimension.Indices, dimension.States);

@@ -50,9 +50,11 @@ public static class LegacyDx11VariantRouting
     }
 
     // The pragma writer also needs this proof, even when the linker could use a
-    // single interface layout. The writer has no access to a host's pair filter.
+    // single interface layout. Only the writer knows which local keywords will
+    // share one D3D11 pragma. The linker must still prove all binary assignments.
     internal static IEnumerable<IGrouping<string, UnitySerializedSubProgram>>? ProveFamilies(
-        List<string> names, StageRoute vertex, StageRoute fragment)
+        List<string> names, StageRoute vertex, StageRoute fragment,
+        IEnumerable<int>? vertexLocalGroupSizes = null, IEnumerable<int>? fragmentLocalGroupSizes = null)
     {
         if (vertex.Groups.Any(group => group.Count() != 1) || fragment.Groups.Any(group => group.Count() != 1))
             return null;
@@ -81,14 +83,36 @@ public static class LegacyDx11VariantRouting
 
         // A non-default projection must select an explicit branch for every local assignment.
         // Missing shared projections and missing local assignments of the default projection fall back together.
-        if (!HasCompleteNonDefaultFamilies(vertexFamilies, defaultProjection, vertex.Keywords.Count - shared.Count)
-            || !HasCompleteNonDefaultFamilies(fragmentFamilies, defaultProjection, fragment.Keywords.Count - shared.Count))
+        if (!HasCompleteNonDefaultFamilies(vertexFamilies, defaultProjection,
+                vertex.Keywords.Count - shared.Count, vertexLocalGroupSizes)
+            || !HasCompleteNonDefaultFamilies(fragmentFamilies, defaultProjection,
+                fragment.Keywords.Count - shared.Count, fragmentLocalGroupSizes))
             return null;
         return vertexFamilies.Concat(fragmentFamilies);
     }
 
-    private static bool HasCompleteNonDefaultFamilies(ILookup<string, UnitySerializedSubProgram> families, string fallback, int localCount)
-        => families.All(family => family.Key == fallback || (localCount < 31 && family.Count() == (1 << localCount)));
+    private static bool HasCompleteNonDefaultFamilies(ILookup<string, UnitySerializedSubProgram> families,
+        string fallback, int localCount, IEnumerable<int>? groupSizes)
+    {
+        if (families.Count == 1) return true;
+
+        // The writer freezes disjoint, mutually exclusive groups before projection.
+        // Every group includes an off state. Since the original conditions are
+        // unique, a family with the full product of row counts covers every state.
+        long states = 1;
+        foreach (int size in groupSizes ?? [])
+        {
+            if (size <= 0 || size > localCount) return false;
+            localCount -= size;
+            states *= size + 1L;
+            if (states > int.MaxValue) return false;
+        }
+
+        // Ungrouped indices (including a stage-local engine macro) remain binary.
+        if (localCount >= 31) return false;
+        states <<= localCount;
+        return families.All(family => family.Key == fallback || family.Count() == states);
+    }
 
     private static bool IsVariantMacro(string symbol)
         => Regex.IsMatch(symbol, @"\A[A-Za-z_][A-Za-z_0-9]*\z", RegexOptions.CultureInvariant)
