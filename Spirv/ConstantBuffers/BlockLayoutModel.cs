@@ -95,7 +95,7 @@ internal sealed class BlockMemberLayout
     /// <summary>Component scalar. Result type of a per-component access.</summary>
     public uint ScalarTypeId { get; set; }
 
-    /// <summary>Column vector of a matrix. Result type of <c>matrix[col]</c>.</summary>
+    /// <summary>Result of gathering a physical register (one HLSL column) from a matrix.</summary>
     public uint ColumnVectorTypeId { get; set; }
 
     /// <summary>Element type of an array member. Result type after ONE array index.</summary>
@@ -123,18 +123,14 @@ internal sealed class BlockMemberLayout
 /// </summary>
 internal sealed class BlockLayout
 {
-    public List<BlockMemberLayout> Members { get; } = new();
+    public List<BlockMemberLayout> Members { get; init; } = new();
+
+    /// <summary>Smaller complete serialized span, pending access validation.</summary>
+    public int? SerializedRegisterCount { get; init; }
 
     /// <summary>
     /// Registers needed to cover every member including padding. Asserts the new
     /// block still fits inside the original flat array.
     /// </summary>
     public int RequiredRegisterCount { get; set; }
-
-    /// <summary>
-    /// Highest register any REAL member touches, ignoring synthesized padding.
-    /// Compared against the SPIR-V array length to decide whether the tail needs
-    /// bridging.
-    /// </summary>
-    public int MaxUsedRegisterCount { get; set; }
 }

@@ -17,10 +17,8 @@ namespace Ruri.ShaderTools.Spirv.ConstantBuffers.Stages;
 /// is followed transparently; it is how bool members stored as uint are read.
 /// The now-dead bitcast is left for the prune stage.
 ///
-/// Loads with no component readers at all are simply re-typed in place, when
-/// their chain translated to a vector-shaped member. That keeps the load valid
-/// against the new pointer type without needing a downstream extract to hang the
-/// rewrite on.
+/// Matrix columns consumed as vectors need a gather. They have no
+/// single pointer in the transposed SPIR-V representation.
 /// </summary>
 internal static class ComponentReadLoweringStage
 {
@@ -52,6 +50,12 @@ internal static class ComponentReadLoweringStage
             if (instruction.OpCode == SpvOpCode.OpLoad && instruction.WordCount >= 4
                 && context.RetargetedChains.TryGetValue(instruction[3], out RetargetedChain? chain))
             {
+                if (chain.Translation is { MatrixColumn: { } column, Indices: var prefix })
+                {
+                    index += GatherColumn(context, index, chain, prefix, column, instruction);
+                    continue;
+                }
+
                 trackedLoads[instruction[2]] = new TrackedLoad
                 {
                     Instruction = instruction,
@@ -120,6 +124,34 @@ internal static class ComponentReadLoweringStage
         }
 
         LegacyDx11ConstantBufferSafety.RestoreWholeScalarReads(context);
+    }
+
+    // An entire register can feed arithmetic directly, without any
+    // OpCompositeExtract to retarget. Keep its vector id and reconstruct
+    // the register from the same [row, column] pairs as scalar reads.
+    private static int GatherColumn(StructuringContext context, int index, RetargetedChain chain,
+        List<uint> prefix, MatrixColumnRead column, SpirvInstruction load)
+    {
+        SpirvModule module = context.Module;
+        uint pointerType = context.UniformPointerTypes[column.ScalarTypeId];
+        uint[] words = new uint[3 + column.Lanes];
+        words[0] = SpvOpCode.MakeInstructionWord(SpvOpCode.OpCompositeConstruct, (ushort)words.Length);
+        words[1] = load[1];
+        words[2] = load[2];
+        var reads = new List<SpirvInstruction>(2 * column.Lanes);
+        for (int row = 0; row < column.Lanes; row++)
+        {
+            uint pointer = module.AllocateId();
+            uint scalar = module.AllocateId();
+            reads.Add(BuildChain(module, chain.InstructionOpCode, pointerType, pointer, chain.BaseVariableId,
+                [.. prefix, context.Constants.ValueToId[(uint)row], column.ColumnIndexId]));
+            reads.Add(module.CreateInstruction(SpvOpCode.OpLoad,
+                [SpvOpCode.MakeInstructionWord(SpvOpCode.OpLoad, 4), column.ScalarTypeId, scalar, pointer]));
+            words[3 + row] = scalar;
+        }
+        module.Instructions.InsertRange(index, reads);
+        load.SetWords(words);
+        return reads.Count;
     }
 
     private static SpirvInstruction BuildChain(

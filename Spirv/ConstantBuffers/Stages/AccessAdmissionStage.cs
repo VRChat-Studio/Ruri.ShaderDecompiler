@@ -12,10 +12,8 @@ namespace Ruri.ShaderTools.Spirv.ConstantBuffers.Stages;
 /// flat array — an invalid module that fails much later, deep inside source
 /// emission, with an error that points nowhere near the real cause.
 ///
-/// Two acceptable outcomes per chain:
-///   1. it translates directly to a member, or
-///   2. it reads a whole register no member matches, but every downstream
-///      component read DOES translate — the lowering stage will handle it.
+/// A chain must resolve directly, through every downstream component
+/// extract, or through plain vector loads of an entire matrix column.
 ///
 /// Failure lines carry the raw instruction words on purpose: that is enough to
 /// disassemble the dumped module and see exactly which access pattern needs
@@ -78,14 +76,24 @@ internal static class AccessAdmissionStage
             }
 
             var translation = AccessTranslator.Translate(plan.Layout, path, context.Constants);
-            bool direct = translation is not null && (LegacyDx11ConstantBufferSafety.PointerElementMatches(definitions, instruction, translation.MemberTypeId)
-                || LegacyDx11ConstantBufferSafety.CanReadScalarDirect(uses, live, definitions, instruction, translation.MemberTypeId));
-            if (direct)
+            if (translation is { MatrixColumn: null }
+                && (LegacyDx11ConstantBufferSafety.PointerElementMatches(definitions, instruction, translation.MemberTypeId)
+                    || LegacyDx11ConstantBufferSafety.CanReadScalarDirect(uses, live, definitions, instruction, translation.MemberTypeId)))
             {
                 continue;
             }
 
             if (LegacyDx11ConstantBufferSafety.CanLowerAllReads(context, uses, live, definitions, instruction[2], plan.Layout, path))
+            {
+                plan.ComponentReads.Add(instruction[2]);
+                continue;
+            }
+
+            // Whole matrix registers need one scalar read per lane. A
+            // pointer escape or memory operands cannot be split safely.
+            if (translation is { MatrixColumn: not null }
+                && LegacyDx11ConstantBufferSafety.PointerElementMatches(definitions, instruction, translation.MemberTypeId)
+                && LegacyDx11ConstantBufferSafety.OnlyPlainLoads(uses, live, instruction[2], translation.MemberTypeId))
             {
                 continue;
             }

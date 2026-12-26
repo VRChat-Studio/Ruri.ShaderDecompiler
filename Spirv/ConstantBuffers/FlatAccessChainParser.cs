@@ -27,7 +27,7 @@ internal static class FlatAccessChainParser
         out FlatAccessPath accessPath)
     {
         accessPath = null!;
-        if (instruction.WordCount < FirstIndexSlot)
+        if (instruction.WordCount <= FirstIndexSlot)
         {
             return false;
         }
@@ -62,12 +62,13 @@ internal static class FlatAccessChainParser
         {
             if (constants.TryGetValue(instruction[operand], out uint value))
             {
-                extraIndices.Add(checked((int)value));
+                if (value > 3) return false;
+                extraIndices.Add((int)value);
                 continue;
             }
 
             if (!SlotExpressionDecomposer.TryParse(instruction[operand], constants, definitions, out SlotExpression component)
-                || !component.IsStatic)
+                || !component.IsStatic || component.ConstantRegisterOffset is < 0 or > 3)
             {
                 return false;
             }
@@ -75,7 +76,7 @@ internal static class FlatAccessChainParser
             extraIndices.Add(component.ConstantRegisterOffset);
         }
 
-        accessPath = new FlatAccessPath { Slot = slot, ExtraIndices = extraIndices };
+        accessPath = new FlatAccessPath { RegisterId = instruction[slotIndex], Slot = slot, ExtraIndices = extraIndices };
         return true;
     }
 }

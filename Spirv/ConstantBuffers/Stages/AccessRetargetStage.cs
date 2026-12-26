@@ -1,5 +1,4 @@
 using Ruri.ShaderTools.Spirv;
-using Ruri.ShaderTools.Spirv.Analysis;
 
 namespace Ruri.ShaderTools.Spirv.ConstantBuffers.Stages;
 
@@ -7,19 +6,15 @@ namespace Ruri.ShaderTools.Spirv.ConstantBuffers.Stages;
 /// Points each rewritten variable at its new block type and retargets every
 /// access chain into it.
 ///
-/// Two outcomes per chain:
-///   * direct translation — the chain's words are rewritten in place to address
-///     the named member, and it is recorded WITH its translation.
-///   * component-read path — the chain reads a whole register no member matches,
-///     so its words are left untouched and it is recorded WITHOUT a translation,
-///     for the lowering stage to fork per component read.
+/// Rewrite direct reads in place. For a register consumed only by extracts,
+/// remember the original path. For a whole matrix column, prepare its array
+/// index once and let each load gather its lanes. Both cases leave the old
+/// chain for the prune stage after all reads have been lowered.
 ///
 /// All pointer types are minted BEFORE the instruction walk, because minting one
 /// inserts into the module and the walk must iterate a stable list. Pointer types
-/// are pre-registered for every depth a translation can return — member, array
-/// element, matrix column, component scalar, and the same four for nested struct
-/// children — so a perfectly translatable chain is never skipped merely because
-/// its result pointer type had not been created yet.
+/// are pre-registered for members, array elements and scalar components,
+/// including those in nested structs.
 /// </summary>
 internal static class AccessRetargetStage
 {
@@ -53,7 +48,6 @@ internal static class AccessRetargetStage
             foreach (BlockMemberLayout member in plan.Layout.Members)
             {
                 EnsurePointerType(context, pointerTypes, member.ScalarTypeId);
-                EnsurePointerType(context, pointerTypes, member.ColumnVectorTypeId);
                 EnsurePointerType(context, pointerTypes, member.ArrayElementTypeId);
 
                 if (member.Shape.StructMembers is null)
@@ -65,16 +59,10 @@ internal static class AccessRetargetStage
                 {
                     EnsurePointerType(context, pointerTypes, child.ResolvedTypeId);
                     EnsurePointerType(context, pointerTypes, child.ScalarTypeId);
-                    EnsurePointerType(context, pointerTypes, child.ColumnVectorTypeId);
                     EnsurePointerType(context, pointerTypes, child.ArrayElementTypeId);
                 }
             }
         }
-
-        // Snapshot after type minting, before the rewrite walk. The walk only
-        // edits access-chain operands, and the probe only inspects
-        // load / bitcast / extract relationships, so this stays valid throughout.
-        OperandUseIndex uses = OperandUseIndex.Build(context.Module);
 
         var retargeted = new Dictionary<uint, RetargetedChain>();
         List<SpirvInstruction> instructions = context.Module.Instructions;
@@ -104,31 +92,15 @@ internal static class AccessRetargetStage
                 continue;
             }
 
-            AccessTranslation? translation = AccessTranslator.Translate(plan.Layout, path, context.Constants);
-
-            if (translation is null)
+            AccessTranslation? translation = null;
+            if (!plan.ComponentReads.Contains(instruction[2]))
             {
-                if (ComponentReadProbe.CanLowerAllReads(uses, instruction[2], plan.Layout, path, context.Constants))
-                {
-                    retargeted[instruction[2]] = new RetargetedChain
-                    {
-                        AccessChainResultId = instruction[2],
-                        BaseVariableId = instruction[3],
-                        InstructionOpCode = instruction.OpCode,
-                        Plan = plan,
-                        OriginalAccessPath = path.Clone(),
-                    };
-                }
-                continue;
+                translation = AccessTranslator.Translate(plan.Layout, path, context.Constants)
+                    ?? throw new InvalidOperationException("Admitted constant-buffer access no longer translates.");
+                i += DerivedIndexEmitter.Emit(context, instructions, i, translation);
+                if (translation.MatrixColumn is null)
+                    WriteChain(instruction, pointerTypes[translation.MemberTypeId], translation.Indices);
             }
-
-            if (!pointerTypes.TryGetValue(translation.MemberTypeId, out uint pointerTypeId))
-            {
-                continue;
-            }
-
-            i += DerivedIndexEmitter.Emit(context, instructions, i, translation);
-            WriteChain(instruction, pointerTypeId, translation.Indices);
 
             retargeted[instruction[2]] = new RetargetedChain
             {

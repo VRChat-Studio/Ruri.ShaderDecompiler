@@ -20,6 +20,40 @@ namespace Ruri.ShaderTools.Pipeline.Naming;
 /// </summary>
 internal static class HlslIdentifier
 {
+    // A cbuffer is an external binding. A sanitised approximation (including
+    // $Globals) cannot recover that binding, so keep the safe type alias.
+    public static bool CanNameGlobal(string name)
+        => name.Length != 0 && name == Sanitize(name) && !Keywords.Contains(name)
+            && !NumericType.IsMatch(name);
+
+    private static readonly System.Text.RegularExpressions.Regex NumericType = new(
+        @"^(?:bool|int|uint|dword|half|float|double|min10float|min16float|min12int|min16int|min16uint)(?:[1-4](?:x[1-4])?)?$");
+
+    private static readonly HashSet<string> Keywords = new(StringComparer.Ordinal)
+    {
+        "asm", "asm_fragment", "auto", "break", "case", "catch", "cbuffer", "centroid", "char",
+        "class", "column_major", "compile", "compile_fragment", "const", "const_cast", "continue",
+        "default", "delete", "discard", "do", "dynamic_cast", "else", "enum", "explicit", "export",
+        "extern", "false", "for", "friend", "fxgroup", "globallycoherent", "goto", "groupshared",
+        "if", "in", "inline", "inout", "interface", "line", "lineadj", "linear", "long", "matrix",
+        "mutable", "namespace", "new", "nointerpolation", "noperspective", "NULL", "operator", "out",
+        "packoffset", "pass", "pixelfragment", "point", "precise", "private", "protected", "public",
+        "register", "reinterpret_cast", "return", "row_major", "sample", "sampler", "sampler1D",
+        "sampler2D", "sampler3D", "samplerCUBE", "sampler_state", "shared", "short", "signed",
+        "sizeof", "snorm", "stateblock", "stateblock_state", "static", "static_cast", "string",
+        "struct", "switch", "tbuffer", "technique", "technique10", "technique11", "template",
+        "texture", "this", "throw", "triangle", "triangleadj", "true", "try", "typedef", "typename",
+        "uniform", "union", "unorm", "unsigned", "using", "vector", "vertexfragment", "virtual",
+        "void", "volatile", "while", "Buffer", "ByteAddressBuffer", "ConstantBuffer", "StructuredBuffer",
+        "AppendStructuredBuffer", "ConsumeStructuredBuffer", "RWBuffer", "RWByteAddressBuffer",
+        "RWStructuredBuffer", "Texture1D", "Texture1DArray", "Texture2D", "Texture2DArray", "Texture2DMS",
+        "Texture2DMSArray", "Texture3D", "TextureCube", "TextureCubeArray", "RWTexture1D", "RWTexture1DArray",
+        "RWTexture2D", "RWTexture2DArray", "RWTexture3D", "SamplerState", "SamplerComparisonState",
+        "InputPatch", "OutputPatch", "PointStream", "LineStream", "TriangleStream", "VertexShader",
+        "PixelShader", "GeometryShader", "HullShader", "DomainShader", "ComputeShader", "BlendState",
+        "RasterizerState", "DepthStencilState", "RenderTargetView", "DepthStencilView",
+    };
+
     /// <summary>
     /// Sanitise, collapse underscore runs, and guard a leading digit. Returns
     /// empty when no alphanumeric character survives — the caller substitutes an

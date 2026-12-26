@@ -118,8 +118,7 @@ internal static class BlockTypeEmitStage
         module.InsertDebugNames(names);
     }
 
-    /// <summary>Struct-type alias. The dot is sanitised to <c>_</c> on emit, so
-    /// the block reads as <c>cbuffer type_&lt;Name&gt;</c>.</summary>
+    /// <summary>Fallback alias before the HLSL binding-name pass.</summary>
     public static string StructTypeAlias(string blockName) => "type." + blockName;
 
     /// <summary>Temporary variable name, overwritten by symbol injection with the

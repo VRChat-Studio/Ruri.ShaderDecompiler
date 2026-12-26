@@ -123,6 +123,7 @@ public static class SpvOpCode
     public const ushort OpShiftLeftLogical = 196;
     public const ushort OpBitwiseOr = 197;
     public const ushort OpBitwiseAnd = 199;
+    public const ushort OpBitFieldInsert = 201;
 
     // --- control flow -----------------------------------------------------
     public const ushort OpPhi = 245;

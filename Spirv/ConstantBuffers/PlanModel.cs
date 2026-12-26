@@ -50,6 +50,9 @@ internal sealed class BlockRewritePlan
     public FlatBlockView Block { get; set; } = null!;
     public BlockLayout Layout { get; set; } = null!;
 
+    // Only the extracts of these registers can be addressed directly.
+    public HashSet<uint> ComponentReads { get; } = new();
+
     public uint NewStructTypeId { get; set; }
     public uint NewPointerTypeId { get; set; }
 

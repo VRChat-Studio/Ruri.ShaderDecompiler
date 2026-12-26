@@ -201,9 +201,13 @@ internal sealed unsafe class SpirvCrossDriver
         }
 
         List<Rename> renames = new();
+        // Cbuffer members share HLSL's global namespace. Keep the generated
+        // prefix if the bare name is a keyword or another block claimed it.
+        var restored = new HashSet<string>(StringComparer.Ordinal);
         string? unnamed = null;
         foreach (FlattenedBlock block in blocks)
         {
+            if (block.AuthoredMembers.Count == 0) continue;
             string variable = ReadName(Api.CompilerGetName(compiler, block.VariableId));
             if (variable.Length == 0)
             {
@@ -227,7 +231,8 @@ internal sealed unsafe class SpirvCrossDriver
                     break;
                 }
 
-                renames.Add(new Rename(variable, name, flattened));
+                if (HlslIdentifier.CanNameGlobal(name) && restored.Add(name))
+                    renames.Add(new Rename(variable, name, flattened));
             }
 
             if (unnamed is not null)
@@ -236,6 +241,7 @@ internal sealed unsafe class SpirvCrossDriver
             }
         }
 
+        if (renames.Count == 0) return unnamed;
         TokenGroups groups = TokenGroups.Of(text, renames);
         foreach (Rename rename in renames)
         {

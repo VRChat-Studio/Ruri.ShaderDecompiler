@@ -12,8 +12,8 @@ namespace Ruri.ShaderTools.Spirv.ConstantBuffers;
 /// of them mean the same thing. Matching on the SHAPE rather than the spelling
 /// is what makes dynamically indexed constant-buffer arrays rewritable.
 ///
-/// <c>OpBitwiseOr</c> is treated as addition when its right operand is a
-/// constant: compilers emit OR for bit-disjoint adds, e.g. <c>(i &lt;&lt; k) | c</c>
+/// <c>OpBitwiseOr</c> is treated as addition only for bit-disjoint operands,
+/// e.g. <c>(i &lt;&lt; k) | c</c>
 /// with <c>c &lt; 2^k</c>. Without that equivalence, instancing access patterns
 /// simply do not parse.
 ///
@@ -34,29 +34,31 @@ namespace Ruri.ShaderTools.Spirv.ConstantBuffers;
 /// </summary>
 internal static class SlotExpressionDecomposer
 {
+    private readonly record struct Term(uint Id, uint? Maximum = null, uint? Mask = null);
+
     public static bool TryParse(uint operandId, ConstantValueMap constants, ResultIdTable definitions, out SlotExpression expression)
     {
         expression = null!;
 
         if (constants.TryGetValue(operandId, out uint constantValue))
         {
-            // A literal above int.MaxValue cannot be a register offset — no
-            // constant buffer has two billion registers — so treat it as opaque
-            // and let the rest of the pipeline fall through to its extract path.
-            expression = constantValue > int.MaxValue
-                ? new SlotExpression { DynamicIndexId = operandId, DynamicIndexStride = 1 }
-                : new SlotExpression { ConstantRegisterOffset = (int)constantValue };
+            // A known invalid register must never turn into an unbounded
+            // dynamic index into the first member.
+            if (constantValue > int.MaxValue) return false;
+            expression = new SlotExpression { ConstantRegisterOffset = (int)constantValue };
             return true;
         }
 
-        if (!TryDecompose(definitions, constants, operandId, out uint dynamicIndexId, out int stride, out int offset))
+        if (!TryDecompose(definitions, constants, operandId, out Term term, out int stride, out int offset))
         {
             return false;
         }
 
         expression = new SlotExpression
         {
-            DynamicIndexId = dynamicIndexId,
+            DynamicIndexId = term.Id,
+            IndexMask = term.Mask,
+            IndexMaximum = term.Maximum,
             DynamicIndexStride = stride,
             ConstantRegisterOffset = offset,
         };
@@ -67,11 +69,11 @@ internal static class SlotExpressionDecomposer
         ResultIdTable definitions,
         ConstantValueMap constants,
         uint valueId,
-        out uint dynamicIndexId,
+        out Term term,
         out int dynamicStride,
         out int constantOffset)
     {
-        dynamicIndexId = 0;
+        term = default;
         dynamicStride = 0;
         constantOffset = 0;
 
@@ -89,6 +91,22 @@ internal static class SlotExpressionDecomposer
 
         ushort opCode = definition.OpCode;
 
+        // BFI(base, value, shift, width) replaces the field, including any
+        // nonzero bits of base inside it. Never index by the unmasked value.
+        if (opCode == SpvOpCode.OpBitFieldInsert && definition.WordCount == 7
+            && definitions.TryGetDefinition(definition[1], out var type)
+            && type.OpCode == SpvOpCode.OpTypeInt && type.WordCount == 4 && type[2] == 32 && type[3] == 0
+            && constants.TryGetValue(definition[3], out uint baseValue) && baseValue <= int.MaxValue
+            && constants.TryGetValue(definition[5], out uint bit) && bit <= 30
+            && constants.TryGetValue(definition[6], out uint width) && width > 0 && width <= 31 - bit)
+        {
+            uint field = (1u << (int)width) - 1;
+            term = new Term(definition[4], field, field);
+            dynamicStride = 1 << (int)bit;
+            constantOffset = (int)(baseValue & ~(field << (int)bit));
+            return true;
+        }
+
         if ((opCode == SpvOpCode.OpIAdd || opCode == SpvOpCode.OpISub || opCode == SpvOpCode.OpBitwiseOr)
             && definition.WordCount >= 5)
         {
@@ -97,7 +115,8 @@ internal static class SlotExpressionDecomposer
 
             if (constants.TryGetValue(right, out uint rightConst)
                 && rightConst <= int.MaxValue
-                && TryDecompose(definitions, constants, left, out dynamicIndexId, out dynamicStride, out constantOffset))
+                && TryDecompose(definitions, constants, left, out term, out dynamicStride, out constantOffset)
+                && (opCode != SpvOpCode.OpBitwiseOr || Disjoint(term, dynamicStride, constantOffset, rightConst)))
             {
                 long combined = opCode == SpvOpCode.OpISub
                     ? (long)constantOffset - (int)rightConst
@@ -112,7 +131,8 @@ internal static class SlotExpressionDecomposer
             if ((opCode == SpvOpCode.OpIAdd || opCode == SpvOpCode.OpBitwiseOr)
                 && constants.TryGetValue(left, out uint leftConst)
                 && leftConst <= int.MaxValue
-                && TryDecompose(definitions, constants, right, out dynamicIndexId, out dynamicStride, out constantOffset))
+                && TryDecompose(definitions, constants, right, out term, out dynamicStride, out constantOffset)
+                && (opCode != SpvOpCode.OpBitwiseOr || Disjoint(term, dynamicStride, constantOffset, leftConst)))
             {
                 long combined = (long)constantOffset + (int)leftConst;
                 if (combined >= int.MinValue && combined <= int.MaxValue)
@@ -131,12 +151,12 @@ internal static class SlotExpressionDecomposer
         // the bits being dropped.
         if ((opCode == SpvOpCode.OpShiftRightLogical || opCode == SpvOpCode.OpShiftRightArithmetic) && definition.WordCount >= 5
             && constants.TryGetValue(definition[4], out uint shift) && shift <= 30
-            && TryDecompose(definitions, constants, definition[3], out uint shiftedIndex, out int shiftedStride, out int shiftedOffset)
+            && TryDecompose(definitions, constants, definition[3], out Term shiftedIndex, out int shiftedStride, out int shiftedOffset)
             && shiftedOffset >= 0
-            && (shiftedIndex == 0 || (shiftedStride > 0 && shiftedStride % (1 << (int)shift) == 0)))
+            && (shiftedIndex.Id == 0 || (shiftedStride > 0 && shiftedStride % (1 << (int)shift) == 0)))
         {
-            dynamicIndexId = shiftedIndex;
-            dynamicStride = shiftedIndex == 0 ? 0 : shiftedStride >> (int)shift;
+            term = shiftedIndex;
+            dynamicStride = shiftedIndex.Id == 0 ? 0 : shiftedStride >> (int)shift;
             constantOffset = shiftedOffset >> (int)shift;
             return true;
         }
@@ -145,12 +165,12 @@ internal static class SlotExpressionDecomposer
         // 2^k - 1 keeps only the low k bits, which a stride that is a multiple of
         // 2^k never touches — the dynamic term vanishes and the result is constant.
         if (opCode == SpvOpCode.OpBitwiseAnd && definition.WordCount >= 5
-            && TryMaskOperands(definition, constants, out uint maskedId, out uint mask)
-            && TryDecompose(definitions, constants, maskedId, out uint maskedIndex, out int maskedStride, out int maskedOffset)
+            && TryMaskOperands(definition, constants, out uint maskedId, out uint mask) && IsLowBitMask(mask)
+            && TryDecompose(definitions, constants, maskedId, out Term maskedIndex, out int maskedStride, out int maskedOffset)
             && maskedOffset >= 0
-            && (maskedIndex == 0 || (maskedStride > 0 && maskedStride % (int)(mask + 1) == 0)))
+            && (maskedIndex.Id == 0 || (maskedStride > 0 && maskedStride % (int)(mask + 1) == 0)))
         {
-            dynamicIndexId = 0;
+            term = default;
             dynamicStride = 0;
             constantOffset = maskedOffset & (int)mask;
             return true;
@@ -165,7 +185,7 @@ internal static class SlotExpressionDecomposer
             uint right = definition[4];
 
             if (constants.TryGetValue(right, out uint rightConst)
-                && TryScale(definitions, constants, left, ComputeStride(opCode, rightConst), out dynamicIndexId, out dynamicStride, out constantOffset))
+                && TryScale(definitions, constants, left, ComputeStride(opCode, rightConst), out term, out dynamicStride, out constantOffset))
             {
                 return true;
             }
@@ -173,7 +193,7 @@ internal static class SlotExpressionDecomposer
             if (opCode == SpvOpCode.OpIMul
                 && constants.TryGetValue(left, out uint leftConst)
                 && leftConst <= int.MaxValue
-                && TryScale(definitions, constants, right, (int)leftConst, out dynamicIndexId, out dynamicStride, out constantOffset))
+                && TryScale(definitions, constants, right, (int)leftConst, out term, out dynamicStride, out constantOffset))
             {
                 return true;
             }
@@ -181,10 +201,24 @@ internal static class SlotExpressionDecomposer
             // dynamic*dynamic or an oversized stride: fall through.
         }
 
-        dynamicIndexId = valueId;
+        term = opCode == SpvOpCode.OpBitwiseAnd && definition.WordCount == 5
+            && TryMaskOperands(definition, constants, out _, out uint bound)
+            ? new Term(valueId, bound) : new Term(valueId);
         dynamicStride = 1;
         constantOffset = 0;
         return true;
+    }
+
+    private static bool Disjoint(Term term, int stride, int offset, uint literal)
+    {
+        if (offset < 0 || (offset & literal) != 0) return false;
+        if (term.Id == 0) return true;
+        // Bits below the stride's lowest set bit come only from the offset.
+        // A bounded index can also leave high bits free, e.g. (eye << 2) | 24.
+        long lowBits = (stride & -stride) - 1L;
+        long maximum = term.Maximum is uint limit ? (long)limit * stride + offset : uint.MaxValue;
+        long higherBits = literal & ~lowBits;
+        return higherBits == 0 || (higherBits & -higherBits) > maximum;
     }
 
     private static bool TryScale(
@@ -192,14 +226,14 @@ internal static class SlotExpressionDecomposer
         ConstantValueMap constants,
         uint valueId,
         int factor,
-        out uint dynamicIndexId,
+        out Term term,
         out int dynamicStride,
         out int constantOffset)
     {
-        dynamicIndexId = 0;
+        term = default;
         dynamicStride = 0;
         constantOffset = 0;
-        if (factor <= 0 || !TryDecompose(definitions, constants, valueId, out uint index, out int stride, out int offset))
+        if (factor <= 0 || !TryDecompose(definitions, constants, valueId, out Term index, out int stride, out int offset))
         {
             return false;
         }
@@ -211,25 +245,25 @@ internal static class SlotExpressionDecomposer
             return false;
         }
 
-        dynamicIndexId = index;
+        term = index;
         dynamicStride = (int)scaledStride;
         constantOffset = (int)scaledOffset;
         return true;
     }
 
-    /// <summary>The non-constant operand of an AND whose other operand is a low-bit mask (2^k - 1).</summary>
+    /// <summary>Any constant AND mask bounds the result. Only a contiguous low mask permits modulo folding.</summary>
     private static bool TryMaskOperands(SpirvInstruction definition, ConstantValueMap constants, out uint maskedId, out uint mask)
     {
         maskedId = 0;
         mask = 0;
-        if (constants.TryGetValue(definition[4], out uint right) && IsLowBitMask(right))
+        if (constants.TryGetValue(definition[4], out uint right))
         {
             maskedId = definition[3];
             mask = right;
             return true;
         }
 
-        if (constants.TryGetValue(definition[3], out uint left) && IsLowBitMask(left))
+        if (constants.TryGetValue(definition[3], out uint left))
         {
             maskedId = definition[4];
             mask = left;

@@ -18,9 +18,14 @@ namespace Ruri.ShaderTools.Spirv.ConstantBuffers;
 /// </summary>
 internal sealed class SlotExpression
 {
-    public int ConstantRegisterOffset { get; set; }
-    public uint DynamicIndexId { get; set; }
-    public int DynamicIndexStride { get; set; }
+    public int ConstantRegisterOffset { get; init; }
+    public uint DynamicIndexId { get; init; }
+    public int DynamicIndexStride { get; init; }
+
+    // A bitfield insert needs an explicit mask on the unshifted source.
+    // An existing AND already implements its mask and only supplies a bound.
+    public uint? IndexMask { get; init; }
+    public uint? IndexMaximum { get; init; }
 
     public bool IsStatic => DynamicIndexId == 0;
 }
@@ -35,17 +40,14 @@ internal sealed class SlotExpression
 /// </summary>
 internal sealed class FlatAccessPath
 {
+    public uint RegisterId { get; init; }
     public SlotExpression Slot { get; set; } = new();
     public List<int> ExtraIndices { get; set; } = new();
 
     public FlatAccessPath Clone() => new()
     {
-        Slot = new SlotExpression
-        {
-            ConstantRegisterOffset = Slot.ConstantRegisterOffset,
-            DynamicIndexId = Slot.DynamicIndexId,
-            DynamicIndexStride = Slot.DynamicIndexStride,
-        },
+        RegisterId = RegisterId,
+        Slot = Slot,
         ExtraIndices = new List<int>(ExtraIndices),
     };
 
@@ -66,18 +68,21 @@ internal sealed class FlatAccessPath
 /// list to feed back into <c>OpAccessChain</c>, plus the SPIR-V type of what it
 /// addresses.
 ///
-/// <see cref="Indices"/> is complete — block member index first, then any
-/// array / column / component indices, with dynamic ids passed through in place.
+/// Direct reads have a complete index list. For a whole matrix column
+/// the list stops at the matrix and the load gathers the individual lanes.
 /// </summary>
 internal sealed class AccessTranslation
 {
     public List<uint> Indices { get; set; } = new();
     public uint MemberTypeId { get; set; }
     public DerivedIndex? Derived { get; set; }
+    public MatrixColumnRead? MatrixColumn { get; init; }
 }
 
+internal readonly record struct MatrixColumnRead(uint ScalarTypeId, int Lanes, uint ColumnIndexId);
+
 /// <summary>
-/// An element index no id holds yet: <c>DynamicIndexId * Multiplier + Addend</c>, standing at <see cref="Position"/> of
+/// An element index no id holds yet: <c>(DynamicIndexId &amp; Mask) * Multiplier + Addend</c>, standing at <see cref="Position"/> of
 /// the translation's indices. A flat access can stride over an array in whole multiples of its element -- eight registers
 /// per light into a float4 array -- so the element it reaches is the dynamic index scaled, plus the elements the constant
 /// part skips. Both constants are among those declared up front, so building the index mints none.
@@ -85,6 +90,7 @@ internal sealed class AccessTranslation
 internal readonly record struct DerivedIndex(
     int Position,
     uint DynamicIndexId,
+    uint MaskConstantId,
     int Multiplier,
     uint MultiplierConstantId,
     int Addend,

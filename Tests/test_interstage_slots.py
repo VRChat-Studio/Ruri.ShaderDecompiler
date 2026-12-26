@@ -2,6 +2,7 @@
 
 import base64
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -13,6 +14,12 @@ from xml.sax.saxutils import quoteattr
 
 
 PROJECT = Path(__file__).resolve().parents[1] / "Ruri.ShaderDecompiler.csproj"
+
+
+def build_host(work, name):
+    subprocess.run(["dotnet", "build", "-c", "Release", "--nologo"], cwd=work, check=True, timeout=180)
+    return work / "bin/Release/net10.0" / (name + (".exe" if os.name == "nt" else ""))
+
 
 # A host can change EntryPoint after the front end has assigned slots.
 HOST = """
@@ -185,13 +192,12 @@ class PipelineTestCase(unittest.TestCase):
               </PropertyGroup>
               <ItemGroup><ProjectReference Include={quoteattr(str(PROJECT))} /></ItemGroup>
             </Project>""", encoding="utf-8")
-        subprocess.run(["dotnet", "build", "-c", "Release", "--nologo"], cwd=cls.work, check=True, timeout=180)
-        cls.host = cls.work / "bin/Release/net10.0/Ruri.ShaderDecompiler.Tests.dll"
+        cls.host = build_host(cls.work, "Ruri.ShaderDecompiler.Tests")
 
     def run_host(self, binary, model, *entries):
         path = self.work / "input.spv"
         path.write_bytes(binary)
-        output = subprocess.check_output(["dotnet", self.host, path, str(model), *entries], timeout=30)
+        output = subprocess.check_output([self.host, path, str(model), *entries], timeout=30)
         return json.loads(output)
 
     def check_tool(self, tool, *args):

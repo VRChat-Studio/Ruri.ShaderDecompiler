@@ -65,5 +65,44 @@ internal static class DeadAccessPruneStage
                 live.Retire(chain);
             }
         }
+
+        PruneReplacedBitFields(context, definitions, live);
+    }
+
+    // A single insert often feeds four register offsets. Leaving the dead
+    // arithmetic in the module makes SPIRV-Cross emit a call and all four
+    // spvBitfieldInsert overloads. Stop at a shared use or the insert itself.
+    private static void PruneReplacedBitFields(StructuringContext context, ResultIdTable definitions, LiveUseCounter live)
+    {
+        var pending = new Stack<uint>();
+        foreach (var chain in context.RetargetedChains.Values)
+        {
+            var path = chain.OriginalAccessPath;
+            if (path.Slot.IndexMask.HasValue) pending.Push(path.RegisterId);
+        }
+        if (pending.Count == 0) return;
+
+        var annotated = new HashSet<uint>();
+        foreach (var instruction in context.Module.Instructions)
+        {
+            if (instruction.OpCode is SpvOpCode.OpName or SpvOpCode.OpDecorate)
+                annotated.Add(instruction[1]);
+            if (instruction.OpCode == SpvOpCode.OpGroupDecorate)
+                foreach (uint id in instruction.Words[2..]) annotated.Add(id);
+        }
+        while (pending.TryPop(out uint id))
+        {
+            if (live.HasLiveConsumer(id) || annotated.Contains(id) || !definitions.TryGetDefinition(id, out var op))
+                continue;
+            if (op.OpCode is SpvOpCode.OpIAdd or SpvOpCode.OpISub or SpvOpCode.OpBitwiseOr
+                or SpvOpCode.OpIMul or SpvOpCode.OpShiftLeftLogical or SpvOpCode.OpShiftRightLogical
+                or SpvOpCode.OpShiftRightArithmetic)
+            {
+                pending.Push(op[3]);
+                pending.Push(op[4]);
+            }
+            else if (op.OpCode != SpvOpCode.OpBitFieldInsert) continue;
+            live.Retire(op);
+        }
     }
 }

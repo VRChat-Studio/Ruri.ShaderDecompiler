@@ -61,20 +61,18 @@ internal static class LayoutGapFiller
     }
 
     /// <summary>
-    /// Extend the layout to cover the SPIR-V array's tail when the last named
-    /// member stops short of it. Same reasoning as an interior hole: those
-    /// registers are real engine fields the seed did not capture, and an access
-    /// into them would otherwise sink the buffer.
+    /// Extend to the validated buffer size. Explicit padding and the final
+    /// element of a struct array already occupy storage, even if never read.
     /// </summary>
-    public static void FillTail(BlockLayout layout, int flatArrayLength)
+    public static void FillTail(BlockLayout layout, int registerCount)
     {
-        if (layout.MaxUsedRegisterCount >= flatArrayLength)
+        int tailStart = layout.RequiredRegisterCount;
+        if (tailStart >= registerCount)
         {
             return;
         }
 
-        int tailStart = layout.MaxUsedRegisterCount;
-        int tailRegisters = flatArrayLength - tailStart;
+        int tailRegisters = registerCount - tailStart;
 
         layout.Members.Add(new BlockMemberLayout
         {
@@ -85,7 +83,7 @@ internal static class LayoutGapFiller
             RegisterCount = tailRegisters,
         });
 
-        layout.RequiredRegisterCount = flatArrayLength;
+        layout.RequiredRegisterCount = registerCount;
     }
 
     private static IEnumerable<BlockMemberLayout> CreateFillers(int gapStart, int gapEnd)

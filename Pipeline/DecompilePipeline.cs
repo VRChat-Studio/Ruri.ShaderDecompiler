@@ -70,7 +70,6 @@ internal sealed class DecompilePipeline
 
             stage = DecompileStage.ConstantBufferStructuring;
             byte[] structured = Structure(spirv, symbols);
-            if (shaderModel == 50) structured = LegacyDx11MatrixRegisterLowering.Apply(spirv, structured);
             deepestModule = structured;
             if (captureStages) result.SpirvAfterStructuring = structured;
 
@@ -103,9 +102,15 @@ internal sealed class DecompilePipeline
             stage = DecompileStage.SourceEmission;
             EmitLanguage language = legacyTessellation ? EmitLanguage.Hlsl : EmitLanguageSelector.Select(injected, entry);
             EmissionPlan plan = BuildPlan(language, entry, shaderModel, frontend.InputSignature, options.VertexInputs, flattened);
+            // Vulkan draw indices include their base. Preserve that
+            // representation in the snapshots and undo it only for DXBC HLSL.
+            byte[] emission = format == ShaderBinaryFormat.Dxbc && shaderModel == 50
+                && language == EmitLanguage.Hlsl && entry.Stage == PipelineStage.Vertex
+                ? LegacyDx11DrawIdLowering.Apply(injected, binary)
+                : injected;
             string source = legacyTessellation
                 ? LegacyDx11TessellationEmitter.Emit(binary, HlslStructTypeNaming.Disambiguate(injected, plan.FlattenedBlocks), plan, _driver)
-                : Emit(injected, symbols, plan);
+                : Emit(emission, symbols, plan);
 
             result.Success = true;
             result.FailedStage = DecompileStage.Completed;
@@ -281,10 +286,8 @@ internal sealed class DecompilePipeline
                 }
             }
 
-            if (authored.Count > 0)
-            {
-                flattened.Add(new FlattenedBlock(binding.Id, structTypeId, authored));
-            }
+            // The binding name survives even when none of its fields did.
+            flattened.Add(new FlattenedBlock(binding.Id, structTypeId, authored));
         }
     }
 

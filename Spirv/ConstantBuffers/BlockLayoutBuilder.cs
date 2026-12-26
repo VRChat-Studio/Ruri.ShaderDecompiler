@@ -19,12 +19,6 @@ internal static class BlockLayoutBuilder
     {
         ConstantBufferParameter symbol = block.Symbol;
 
-        bool hasNumeric = symbol.VectorParameters.Length > 0 || symbol.MatrixParameters.Length > 0;
-        if (!hasNumeric && symbol.StructParameters.Length == 0)
-        {
-            return null;
-        }
-
         int byteCeiling = block.ArrayLength * 16;
         var members = new List<BlockMemberLayout>();
 
@@ -46,30 +40,31 @@ internal static class BlockLayoutBuilder
             }
         }
 
-        members.Sort(static (left, right) => left.ByteOffset.CompareTo(right.ByteOffset));
-        if (members.Count == 0)
+        // Validate against the complete metadata before adding holes. A field
+        // dropped by this permutation cannot justify shortening its storage.
+        int declaredCount = symbol.MatrixParameters.Length + symbol.VectorParameters.Length + symbol.StructParameters.Length;
+        bool usableSize = !symbol.IsPartialCB && symbol.Size > 0 && symbol.Size % 16 == 0
+            && symbol.Size < byteCeiling && members.Count == declaredCount
+            && members.All(member => member.ByteOffset <= symbol.Size - member.SpanBytes)
+            && symbol.StructParameters.All(s => s.StructSize > 0
+                && s.Index + (long)s.StructSize * Math.Max(1, s.ArraySize) <= symbol.Size);
+        if (members.Count == 0 && !usableSize)
         {
             return null;
         }
 
+        members.Sort(static (left, right) => left.ByteOffset.CompareTo(right.ByteOffset));
         LayoutGapFiller.FillInteriorGaps(members);
 
-        var layout = new BlockLayout();
-        int maxUsedByteOffset = 0;
-        int maxReferencedByteOffset = 0;
-
-        foreach (BlockMemberLayout member in members)
+        // The stage checks the candidate size against actual reads before
+        // materialising the tail and its type/index constants.
+        int byteEnd = members.Count == 0 ? 0 : members.Max(static m => m.ByteOffset + m.SpanBytes);
+        return new BlockLayout
         {
-            layout.Members.Add(member);
-            maxUsedByteOffset = Math.Max(maxUsedByteOffset, member.ByteOffset + member.SpanBytes);
-            maxReferencedByteOffset = Math.Max(maxReferencedByteOffset, ReferencedByteEnd(member));
-        }
-
-        layout.RequiredRegisterCount = Math.Max(1, (maxUsedByteOffset + 15) / 16);
-        layout.MaxUsedRegisterCount = Math.Max(1, (maxReferencedByteOffset + 15) / 16);
-
-        LayoutGapFiller.FillTail(layout, block.ArrayLength);
-        return layout;
+            Members = members,
+            RequiredRegisterCount = (byteEnd + 15) / 16,
+            SerializedRegisterCount = usableSize ? symbol.Size / 16 : null,
+        };
     }
 
     /// <summary>
@@ -89,38 +84,6 @@ internal static class BlockLayoutBuilder
         int endRegister = Math.Max(startRegister + 1, (endByteOffset + 15) / 16);
         return endRegister - startRegister;
     }
-
-    // Highest byte a REAL member reaches. Explicit padding members contribute
-    // nothing, so trailing padding never inflates the "how much of the flat array
-    // is genuinely described" figure that drives tail filling.
-    private static int ReferencedByteEnd(BlockMemberLayout member)
-    {
-        if (IsExplicitPadding(member))
-        {
-            return 0;
-        }
-
-        List<BlockMemberLayout>? children = member.Shape.StructMembers;
-        if (member.Shape.Kind != MemberShapeKind.Struct || children is null || children.Count == 0)
-        {
-            return member.ByteOffset + member.SpanBytes;
-        }
-
-        int childEnd = 0;
-        foreach (BlockMemberLayout child in children)
-        {
-            childEnd = Math.Max(childEnd, ReferencedByteEnd(child));
-        }
-
-        // Every element before the last is in use whole; only the last one's
-        // trailing padding is left out. Counting a single element instead puts
-        // the tail filler on top of element 1 of a struct array.
-        int precedingElements = Math.Max(member.Shape.ArrayLength, 1) - 1;
-        return member.ByteOffset + (precedingElements * member.Shape.StructElementStride) + childEnd;
-    }
-
-    private static bool IsExplicitPadding(BlockMemberLayout member)
-        => !string.IsNullOrWhiteSpace(member.Name) && member.Name.StartsWith("_pad", StringComparison.Ordinal);
 
     private static BlockMemberLayout? TryCreateNumericMember(NumericShaderParameter symbol, int byteCeiling)
     {
@@ -228,7 +191,11 @@ internal static class BlockLayoutBuilder
 
     private static MemberShape? TryCreateShape(NumericShaderParameter symbol)
     {
-        if (symbol.RowCount <= 0 || symbol.ColumnCount <= 0)
+        // OpTypeMatrix requires 2..4 floating-point vectors of 2..4 lanes.
+        // A nonrepresentable field cannot safely be recovered as a matrix.
+        if (symbol.RowCount is 0 or > 4 || symbol.ColumnCount is 0 or > 4
+            || symbol.IsMatrix && (symbol.Type != ShaderParamType.Float || symbol.RowCount < 2
+                || symbol.ColumnCount < 2 || symbol.Index % 16 != 0))
         {
             return null;
         }

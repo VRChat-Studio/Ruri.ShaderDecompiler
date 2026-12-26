@@ -3,7 +3,7 @@ using Ruri.ShaderTools.Spirv;
 namespace Ruri.ShaderTools.Spirv.ConstantBuffers;
 
 /// <summary>
-/// Builds a translation's derived element index right before the chain that uses it: <c>dynamic * multiplier</c>, then
+/// Builds a translation's derived element index right before the chain that uses it: optional mask, multiply, then
 /// <c>+ addend</c>, each step only when it changes the value, in the dynamic index's own integer type. The dynamic index is
 /// defined ahead of the chain it fed and the constants are module-level, so both instructions dominate the chain they are
 /// placed in front of.
@@ -23,6 +23,17 @@ internal static class DerivedIndexEmitter
         uint typeId = definition[1];
         uint value = derived.DynamicIndexId;
         int inserted = 0;
+
+        if (derived.MaskConstantId != 0)
+        {
+            uint masked = context.Module.AllocateId();
+            instructions.Insert(position + inserted, context.Module.CreateInstruction(SpvOpCode.OpBitwiseAnd,
+            [
+                SpvOpCode.MakeInstructionWord(SpvOpCode.OpBitwiseAnd, 5), typeId, masked, value, derived.MaskConstantId,
+            ]));
+            inserted++;
+            value = masked;
+        }
 
         if (derived.Multiplier != 1)
         {

@@ -6,9 +6,9 @@ import tempfile
 import unittest
 
 if __package__:
-    from .test_interstage_slots import module
+    from .test_interstage_slots import build_host, module
 else:
-    from test_interstage_slots import module
+    from test_interstage_slots import build_host, module
 
 
 class BatchTests(unittest.TestCase):
@@ -16,8 +16,8 @@ class BatchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "batch.spv"
             path.write_bytes(module())
-            subprocess.run(["dotnet", "run", "-c", "Release", "--project", Path(__file__).parent,
-                            "--", path], check=True, timeout=180)
+            host = build_host(Path(__file__).resolve().parent, "Ruri.ShaderDecompiler.Tests")
+            subprocess.run([host, path], check=True, timeout=180)
 
 
 if __name__ == "__main__":

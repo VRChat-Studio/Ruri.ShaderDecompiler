@@ -23,8 +23,8 @@ namespace Ruri.ShaderTools.Pipeline.Naming;
 ///
 /// 2. THE ALIAS/VARIABLE SPLIT. A constant buffer's struct type gets the
 ///    <c>type.&lt;Name&gt;</c> alias while its variable gets the bare name. The two
-///    strings MUST differ: if they collide, the emitter's uniquify pass appends a
-///    <c>_1</c> that then prefixes every member name.
+///    strings MUST differ. HLSL emission later moves recoverable binding names
+///    onto the block types once the full set of global symbols is known.
 ///
 /// The struct type is always named, including for buffers whose rewrite was
 /// abandoned — that is the only chance those get a real block name instead of a
@@ -45,8 +45,8 @@ internal sealed class ResourceNamePlanner
     {
         var patches = new List<NamePatch>();
         var patchedIds = new HashSet<uint>();
-        var variableNameUses = new Dictionary<string, int>(StringComparer.Ordinal);
-        var structAliasUses = new Dictionary<string, int>(StringComparer.Ordinal);
+        var variableNameUses = new HashSet<string>(StringComparer.Ordinal);
+        var structAliasUses = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (ResourceBinding resource in symbols.EnumerateResourceBindings())
         {
@@ -120,13 +120,12 @@ internal sealed class ResourceNamePlanner
         }
     }
 
-    private static string Disambiguate(Dictionary<string, int> uses, string baseName, int binding)
+    private static string Disambiguate(HashSet<string> uses, string baseName, int binding)
     {
-        string name = uses.TryGetValue(baseName, out int previous) && previous > 0
-            ? $"{baseName}_b{binding}"
-            : baseName;
-
-        uses[baseName] = uses.GetValueOrDefault(baseName) + 1;
+        if (uses.Add(HlslIdentifier.Sanitize(baseName))) return baseName;
+        string stem = $"{baseName}_b{binding}";
+        string name = stem;
+        for (int i = 1; !uses.Add(HlslIdentifier.Sanitize(name)); i++) name = $"{stem}_{i}";
         return name;
     }
 

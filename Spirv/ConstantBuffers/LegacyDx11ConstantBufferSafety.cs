@@ -27,12 +27,17 @@ internal static class LegacyDx11ConstantBufferSafety
             || !definitions.TryGetDefinition(chain[1], out var pointer)
             || pointer.OpCode != SpvOpCode.OpTypePointer || pointer.WordCount != 4
             || !IsScalar32(definitions, pointer[3])) return false;
+        return OnlyPlainLoads(uses, live, chain[2], pointer[3]);
+    }
+
+    public static bool OnlyPlainLoads(OperandUseIndex uses, LiveUseCounter live, uint chainId, uint typeId)
+    {
         int loads = 0;
         var visited = new HashSet<SpirvInstruction>();
-        foreach (var load in uses.UsersOf(chain[2]))
+        foreach (var load in uses.UsersOf(chainId))
             if (visited.Add(load) && load.OpCode == SpvOpCode.OpLoad && load.WordCount == 4
-                && load[3] == chain[2] && load[1] == pointer[3]) loads++;
-        return loads > 0 && loads == live.ConsumerCount(chain[2]);
+                && load[3] == chainId && load[1] == typeId) loads++;
+        return loads > 0 && loads == live.ConsumerCount(chainId);
     }
 
     public static void RestoreWholeScalarReads(StructuringContext context)

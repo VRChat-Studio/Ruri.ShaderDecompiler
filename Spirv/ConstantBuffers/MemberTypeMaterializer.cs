@@ -22,11 +22,14 @@ internal static class MemberTypeMaterializer
     {
         MemberShape shape = member.Shape;
 
+        // SPIRV-Cross spells RowMajor SPIR-V matrices as column_major HLSL
+        // with the dimensions reversed. Each physical register is one SPIR-V
+        // row (one HLSL column), so an R x C field needs R vectors of size C.
         uint baseTypeId = shape.Kind switch
         {
             MemberShapeKind.Scalar => types.EnsureScalar(shape.ScalarKind),
             MemberShapeKind.Vector => types.EnsureVector(shape.ScalarKind, shape.Rows),
-            MemberShapeKind.Matrix => types.EnsureMatrix(shape.Rows, shape.Columns),
+            MemberShapeKind.Matrix => types.EnsureMatrix(shape.Columns, shape.Rows),
             MemberShapeKind.Struct => MaterializeStruct(module, types, member),
             _ => 0,
         };
@@ -86,7 +89,7 @@ internal static class MemberTypeMaterializer
             {
                 MemberShapeKind.Scalar => scalarTypeId,
                 MemberShapeKind.Vector => types.EnsureVector(shape.ScalarKind, shape.Rows),
-                MemberShapeKind.Matrix => types.EnsureMatrix(shape.Rows, shape.Columns),
+                MemberShapeKind.Matrix => types.EnsureMatrix(shape.Columns, shape.Rows),
                 _ => 0,
             };
         }
