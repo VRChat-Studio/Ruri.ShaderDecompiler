@@ -64,13 +64,18 @@ internal static class VariantChainWriter
         var keywords = KeywordSymbols.ForPass(names, pass);
         string? usedEngineKeyword = enginePassKeyword is not null && keywords.Contains(enginePassKeyword) ? enginePassKeyword : null;
         var directives = passOptions?.Invoke(subShaderIndex, passIndex, pass, names, usedEngineKeyword);
+        bool commentsOnly = true;
         if (directives is not null)
         {
             foreach (string line in directives.Annotations)
+            {
+                // Arbitrary injected HLSL could change meaning when a macro is absent.
+                commentsOnly &= TextLines.Split(line).All(part => string.IsNullOrWhiteSpace(part)
+                    || (part.TrimStart().StartsWith("//", StringComparison.Ordinal) && !part.TrimEnd().EndsWith('\\')));
                 writer.Line(line);
+            }
         }
-        VariantKeywordPragmas.Write(writer, pass, names, keywords, usedEngineKeyword,
-            directives?.KeywordLayout ?? ShaderLabKeywordLayout.Independent);
+        VariantKeywordPragmas.Write(writer, pass, names, keywords, usedEngineKeyword, directives, commentsOnly);
 
         writer.Blank();
 

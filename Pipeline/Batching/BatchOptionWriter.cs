@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 
 namespace Ruri.ShaderTools.Pipeline.Batching;
 
-internal sealed class BatchOptionWriter(int byteLimit)
+internal sealed class BatchOptionWriter(int byteLimit, bool requireCompleteCollections = false)
 {
     private readonly ArrayBufferWriter<byte> _scratch = new();
 
@@ -24,8 +24,20 @@ internal sealed class BatchOptionWriter(int byteLimit)
         Write(options.ShaderModel);
         Write(options.TessellationVertex);
         Write(options.VertexInputs, static (w, input) => { w.Write(input.Location); w.Write(input.Semantic); });
-        if (options.Symbols is not { } symbols) return _scratch.WrittenSpan;
+        if (options.Symbols is { } symbols) WriteSymbols(symbols);
+        return _scratch.WrittenSpan;
+    }
 
+    // Like Encode, the returned view is valid only until the next call on this writer.
+    internal ReadOnlySpan<byte> EncodeSymbols(SerializedProgramData symbols)
+    {
+        _scratch.ResetWrittenCount();
+        WriteSymbols(symbols);
+        return _scratch.WrittenSpan;
+    }
+
+    private void WriteSymbols(SerializedProgramData symbols)
+    {
         Write(symbols.EntryPoint);
         Write(symbols.VectorParameters, Numeric);
         Write(symbols.MatrixParameters, Numeric);
@@ -70,7 +82,6 @@ internal sealed class BatchOptionWriter(int byteLimit)
             });
         });
         Write(symbols.UsedMaterials, static (w, name) => w.Write(name));
-        return _scratch.WrittenSpan;
     }
 
     private static void Numeric(BatchOptionWriter w, NumericShaderParameter n)
@@ -86,6 +97,8 @@ internal sealed class BatchOptionWriter(int byteLimit)
 
     private void Write<T>(IReadOnlyList<T>? values, Action<BatchOptionWriter, T> write)
     {
+        if (requireCompleteCollections && values is null)
+            throw new NotSupportedException("Missing shader parameter collection.");
         if (!IsKnownCollection(values))
             throw new NotSupportedException("Batch reuse requires an array or List<T> option collection.");
 

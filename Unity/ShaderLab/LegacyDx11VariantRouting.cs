@@ -44,10 +44,19 @@ public static class LegacyDx11VariantRouting
     {
         var vertex = BuildStage(pass.ProgVertex!.SubPrograms);
         var fragment = BuildStage(pass.ProgFragment!.SubPrograms);
+        return ProveFamilies(EffectiveKeywordNames(shaderNames, pass), vertex, fragment)?
+            .SelectMany(family => family.Select(program => (Program: program, Family: family.Key)))
+            .ToDictionary(pair => pair.Program, pair => pair.Family);
+    }
+
+    // The pragma writer also needs this proof, even when the linker could use a
+    // single interface layout. The writer has no access to a host's pair filter.
+    internal static IEnumerable<IGrouping<string, UnitySerializedSubProgram>>? ProveFamilies(
+        List<string> names, StageRoute vertex, StageRoute fragment)
+    {
         if (vertex.Groups.Any(group => group.Count() != 1) || fragment.Groups.Any(group => group.Count() != 1))
             return null;
 
-        var names = EffectiveKeywordNames(shaderNames, pass);
         var macros = new HashSet<string>(StringComparer.Ordinal);
         foreach (ushort index in vertex.Keywords.Union(fragment.Keywords))
         {
@@ -75,9 +84,7 @@ public static class LegacyDx11VariantRouting
         if (!HasCompleteNonDefaultFamilies(vertexFamilies, defaultProjection, vertex.Keywords.Count - shared.Count)
             || !HasCompleteNonDefaultFamilies(fragmentFamilies, defaultProjection, fragment.Keywords.Count - shared.Count))
             return null;
-        return vertexFamilies.Concat(fragmentFamilies)
-            .SelectMany(family => family.Select(program => (Program: program, Family: family.Key)))
-            .ToDictionary(pair => pair.Program, pair => pair.Family);
+        return vertexFamilies.Concat(fragmentFamilies);
     }
 
     private static bool HasCompleteNonDefaultFamilies(ILookup<string, UnitySerializedSubProgram> families, string fallback, int localCount)

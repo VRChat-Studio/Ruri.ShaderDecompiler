@@ -2,11 +2,12 @@ namespace Ruri.ShaderTools.Unity.ShaderLab;
 
 internal static class VariantKeywordPragmas
 {
-    private sealed record KeywordGroup(int StageMask, List<string> Keywords);
+    internal sealed record KeywordGroup(int StageMask, List<string> Keywords);
 
     public static void Write(IndentedWriter writer, UnitySerializedPass pass, List<string> names,
-        List<string> passKeywords, string? engineKeyword, ShaderLabKeywordLayout layout)
+        List<string> passKeywords, string? engineKeyword, ShaderLabPassDirectives? directives, bool commentsOnly)
     {
+        var layout = directives?.KeywordLayout ?? ShaderLabKeywordLayout.Independent;
         var keywords = passKeywords.Where(keyword => keyword != engineKeyword).ToArray();
         var independent = keywords.Select(keyword => $"#pragma multi_compile _ {keyword}").ToArray();
         if (layout == ShaderLabKeywordLayout.Independent || keywords.Length == 0)
@@ -56,6 +57,12 @@ internal static class VariantKeywordPragmas
         bool scopeStages = layout == ShaderLabKeywordLayout.CacheStageGroups
             && stages.Any(slot => slot.Stage == "Vertex") && stages.Any(slot => slot.Stage == "Fragment")
             && stages.All(slot => slot.Stage is "Vertex" or "Fragment" or "Geometry");
+        // Freeze the original groups first. Re-grouping after projection could turn
+        // two independent dimensions into one mutually exclusive declaration.
+        if (scopeStages && stages.Length == 2 && commentsOnly
+            && groups.Any(group => group.StageMask == VariantEquivalenceAnalyzer.Shared))
+            VariantEquivalenceAnalyzer.ScopeSharedGroups(pass, names, groups, directives?.ReportStageStatistics);
+
         var restored = groups.Select(group =>
         {
             string suffix = string.Empty;

@@ -17,7 +17,33 @@ public enum ShaderLabKeywordLayout
     CacheStageGroups,
 }
 
-public sealed record ShaderLabPassDirectives(IEnumerable<string> Annotations, ShaderLabKeywordLayout KeywordLayout);
+public sealed record ShaderLabPassDirectives(IEnumerable<string> Annotations, ShaderLabKeywordLayout KeywordLayout)
+{
+    /// <summary>Optional per-pass observer for shared D3D11 vertex/fragment keyword analysis.</summary>
+    public Action<ShaderLabStageStatistics>? ReportStageStatistics { get; init; }
+}
+
+/// <summary>
+/// Counts refer to original catalog rows and their projections, before Unity's own filtering.
+/// DistinctPrograms is null when the program identity could not be established.
+/// </summary>
+public sealed record ShaderLabStageStatistics(string Stage, int OriginalVariants, int? DistinctPrograms,
+    int ProjectedVariants, IReadOnlyList<ShaderLabKeywordDecision> Decisions);
+
+/// <summary>One recovered shared multi_compile group, with an implicit off state.</summary>
+public sealed record ShaderLabKeywordDecision(IReadOnlyList<string> Keywords, ShaderLabKeywordDisposition Disposition);
+
+public enum ShaderLabKeywordDisposition
+{
+    RemovedFromStage,
+    KeptForKeywordSpace,
+    ProtectedKeyword,
+    MacroDependency,
+    IncompleteCoverage,
+    DifferentPrograms,
+    UnprovenRouting,
+    UnavailableProgram,
+}
 
 public delegate ShaderLabPassDirectives ShaderLabPassOptions(int subShaderIndex, int passIndex,
     UnitySerializedPass pass, IReadOnlyList<string> keywordNames, string? enginePassKeyword);
