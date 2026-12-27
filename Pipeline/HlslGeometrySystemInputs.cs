@@ -12,18 +12,26 @@ using static Ruri.ShaderTools.Spirv.SpvOpCode;
 namespace Ruri.ShaderTools.Pipeline;
 
 /// <summary>
-/// spirv-cross HLSL rejects Geometry shaders carrying <c>BuiltIn InvocationId</c> (8)
-/// with <c>Unsupported builtin in HLSL: 8</c>. Temporarily lower that single scalar
-/// <c>Input</c> variable to a uniquely named <c>Private</c> variable in the emission
-/// SPIR-V buffer, then restore the <c>SV_GSInstanceID</c> entry parameter (and
-/// <c>[instance(N)]</c> attribute when not emitted by the backend) on <c>main</c>.
+/// Geometry PrimitiveId and InvocationId belong to the primitive, not the
+/// vertex array. Give each a Private variable in the emission copy and
+/// initialize it from a standalone HLSL system value on entry.
 /// </summary>
-internal static class HlslGeometryInvocationInput
+internal static class HlslGeometrySystemInputs
 {
     private const uint DecorationFlat = 14;
     private const ushort OpDecorateString = 5632, OpMemberDecorateString = 5633;
 
-    internal sealed record Plan(string SentinelName, string ParameterName, string HlslType, uint? Invocations);
+    internal sealed record Input(BuiltIn Kind, uint Id, string HlslType)
+    {
+        public bool Primitive => Kind == BuiltIn.PrimitiveId;
+        public string SentinelName => Primitive ? $"vrcr_gs_primitive_{Id}" : $"vrcr_gs_invocation_{Id}";
+        public string ParameterName => Primitive ? "_ruri_geometry_primitive_id" : $"{SentinelName}_param";
+        public string Semantic => Primitive ? "SV_PrimitiveID" : "SV_GSInstanceID";
+        public string ParameterType => Primitive ? "uint" : HlslType;
+        public string Value => Primitive && HlslType == "int" ? $"asint({ParameterName})" : ParameterName;
+    }
+
+    internal sealed record Plan(IReadOnlyList<Input> Inputs, uint? Invocations);
 
     public static (byte[] Spirv, Plan? Plan) Lower(byte[] bytes)
     {
@@ -41,7 +49,7 @@ internal static class HlslGeometryInvocationInput
 
         int bound = module.IdBound;
         var definitions = new Dictionary<uint, SpirvInstruction>();
-        SpirvInstruction? invocation = null;
+        var decorations = new List<SpirvInstruction>();
         foreach (var inst in module.Instructions)
         {
             if (SpvInstructionTraits.GetResultIdIndex(inst) is int slot)
@@ -52,43 +60,50 @@ internal static class HlslGeometryInvocationInput
             }
 
             if (inst.OpCode == OpMemberDecorate && inst.WordCount >= 5
-                && inst[3] == Decoration.BuiltIn && inst[4] == (uint)BuiltIn.InvocationId)
-                throw new InvalidOperationException("Unsupported geometry Input struct block carrying BuiltIn InvocationId.");
+                && inst[3] == Decoration.BuiltIn && (BuiltIn)inst[4] is BuiltIn.InvocationId or BuiltIn.PrimitiveId)
+                throw new InvalidOperationException("Unsupported geometry Input struct block carrying a geometry system value.");
             if (inst.OpCode != OpDecorate) continue;
             if (inst.WordCount < 3 || inst[2] == Decoration.BuiltIn && inst.WordCount != 4)
                 throw new InvalidOperationException("Malformed geometry OpDecorate.");
-            if (inst[2] != Decoration.BuiltIn || inst[3] != (uint)BuiltIn.InvocationId) continue;
-            if (invocation != null)
-                throw new InvalidOperationException("Multiple geometry Input BuiltIn InvocationId decorations are not supported.");
-            invocation = inst;
+            if (inst[2] == Decoration.BuiltIn && (BuiltIn)inst[3] is BuiltIn.InvocationId or BuiltIn.PrimitiveId)
+                decorations.Add(inst);
         }
 
-        if (invocation == null) return (bytes, null);
+        // Geometry can read and write PrimitiveId in the same entry.
+        decorations.RemoveAll(d => d[3] == (uint)BuiltIn.PrimitiveId
+            && definitions.GetValueOrDefault(d[1]) is { OpCode: OpVariable, WordCount: >= 4 } v
+            && v[3] == StorageClass.Output);
+        if (decorations.Count == 0) return (bytes, null);
         if (entries.Count != 1)
-            throw new InvalidOperationException("Single-entry geometry module required for BuiltIn InvocationId input lowering.");
+            throw new InvalidOperationException("Single-entry geometry module required for system input lowering.");
 
         SpirvInstruction entry = entries[0];
-        uint entryId = entry[2], varId = invocation[1];
+        uint entryId = entry[2];
         if (definitions.GetValueOrDefault(entryId)?.OpCode != OpFunction)
             throw new InvalidOperationException("Missing geometry entry function.");
-        if (!definitions.TryGetValue(varId, out var varInst) || varInst.OpCode == OpDecorationGroup)
-            throw new InvalidOperationException("Missing target or unsupported decoration group carrying BuiltIn InvocationId.");
-        if (varInst.OpCode != OpVariable || varInst.WordCount != 4 || varInst[3] != StorageClass.Input)
-            throw new InvalidOperationException("Geometry BuiltIn InvocationId requires an Input variable without an initializer.");
-        if (!definitions.TryGetValue(varInst[1], out var ptr) || ptr.OpCode != OpTypePointer
-            || ptr.WordCount != 4 || ptr[2] != StorageClass.Input || ptr.Offset >= varInst.Offset)
-            throw new InvalidOperationException("Geometry Input BuiltIn InvocationId variable does not reference an Input OpTypePointer.");
-        if (!definitions.TryGetValue(ptr[3], out var scalar) || scalar.OpCode != OpTypeInt
-            || scalar.WordCount != 4 || scalar[2] != 32 || scalar[3] > 1 || scalar.Offset >= ptr.Offset)
-            throw new InvalidOperationException("Geometry Input BuiltIn InvocationId variable must have scalar 32-bit integer type.");
-
         SpirvLiteral.EntryPointName(entry.Words, out int interfaceStart);
         var interfaceIds = entry.Words[interfaceStart..].ToArray();
-        if (interfaceIds.Count(id => id == varId) != 1)
-            throw new InvalidOperationException("Geometry InvocationId must occur exactly once in the OpEntryPoint interface.");
+        var inputs = new Dictionary<uint, Input>();
+        foreach (var decoration in decorations.OrderBy(d => d[3]))
+        {
+            uint id = decoration[1];
+            var kind = (BuiltIn)decoration[3];
+            if (inputs.ContainsKey(id) || inputs.Values.Any(i => i.Kind == kind))
+                throw new InvalidOperationException($"Multiple geometry Input BuiltIn {kind} decorations.");
+            if (!definitions.TryGetValue(id, out var variable) || variable.OpCode == OpDecorationGroup)
+                throw new InvalidOperationException($"Missing target or unsupported decoration group carrying BuiltIn {kind}.");
+            if (variable.OpCode != OpVariable || variable.WordCount != 4 || variable[3] != StorageClass.Input
+                || interfaceIds.Count(x => x == id) != 1)
+                throw new InvalidOperationException($"Geometry {kind} requires one uninitialized Input in the entry interface.");
+            if (!definitions.TryGetValue(variable[1], out var ptr) || ptr.OpCode != OpTypePointer
+                || ptr.WordCount != 4 || ptr[2] != StorageClass.Input || ptr.Offset >= variable.Offset)
+                throw new InvalidOperationException($"Geometry {kind} requires an Input OpTypePointer.");
+            if (!definitions.TryGetValue(ptr[3], out var scalar) || scalar.OpCode != OpTypeInt
+                || scalar.WordCount != 4 || scalar[2] != 32 || scalar[3] > 1 || scalar.Offset >= ptr.Offset)
+                throw new InvalidOperationException($"Geometry {kind} requires a scalar 32-bit integer.");
+            inputs.Add(id, new Input(kind, id, scalar[3] == 0 ? "uint" : "int"));
+        }
 
-        string sentinel = $"vrcr_gs_invocation_{varId}";
-        string parameter = $"{sentinel}_param";
         uint? invocations = null;
         bool inFunction = false;
         foreach (var inst in module.Instructions)
@@ -101,13 +116,13 @@ internal static class HlslGeometryInvocationInput
                 case OpFunctionEnd:
                     inFunction = false;
                     break;
-                case OpVariable when inst == varInst && inFunction:
-                    throw new InvalidOperationException("Geometry InvocationId must be a global input.");
+                case OpVariable when inFunction && inputs.ContainsKey(inst[2]):
+                    throw new InvalidOperationException("Geometry system value must be a global input.");
                 case OpName or OpMemberName:
                     int start = inst.OpCode == OpName ? 2 : 3;
                     string name = HlslIdentifier.Sanitize(SpirvLiteral.ReadString(inst.Words, start));
-                    if (name == sentinel || name == parameter)
-                        throw new InvalidOperationException($"Generated geometry invocation identifier '{name}' collides with an existing symbol.");
+                    if (inputs.Values.Any(i => name == i.SentinelName || name == i.ParameterName))
+                        throw new InvalidOperationException($"Generated geometry system identifier '{name}' collides with an existing symbol.");
                     break;
                 case OpExecutionMode or OpExecutionModeId when inst.WordCount >= 3 && inst[1] == entryId
                     && inst[2] == (uint)ExecutionMode.Invocations:
@@ -115,28 +130,32 @@ internal static class HlslGeometryInvocationInput
                         throw new InvalidOperationException("Malformed or duplicate geometry Invocations execution mode (expected 1..32).");
                     invocations = inst[3];
                     break;
-                case OpDecorate when inst[1] == varId && inst != invocation:
+                case OpDecorate when inputs.ContainsKey(inst[1]) && !decorations.Contains(inst):
                     if (inst.WordCount != 3 || inst[2] is not (DecorationFlat or Decoration.NonWritable))
-                        throw new InvalidOperationException($"Unsupported decoration {inst[2]} on geometry Input BuiltIn InvocationId variable.");
+                        throw new InvalidOperationException($"Unsupported decoration {inst[2]} on geometry system input.");
                     break;
                 case OpMemberDecorate or OpMemberDecorateString or OpDecorateString:
                     // Only the target is an ID here. Member indices and strings are literals.
-                    if (inst.WordCount < 2 || inst[1] == varId)
-                        throw new InvalidOperationException("Unsupported member or string decoration on geometry InvocationId.");
+                    if (inst.WordCount < 2 || inputs.ContainsKey(inst[1]))
+                        throw new InvalidOperationException("Unsupported member or string decoration on geometry system input.");
                     break;
                 case OpGroupDecorate:
                 case OpGroupMemberDecorate:
                     // GroupMemberDecorate alternates target IDs and literal member indices.
                     int step = inst.OpCode == OpGroupDecorate ? 1 : 2;
-                    if (inst.WordCount < 2 + step || inst.WordCount % step != 0 || inst[1] == varId)
+                    if (inst.WordCount < 2 + step || inst.WordCount % step != 0 || inputs.ContainsKey(inst[1]))
                         throw new InvalidOperationException("Invalid geometry decoration group.");
                     for (int i = 2; i < inst.WordCount; i += step)
-                        if (inst[i] == varId)
-                            throw new InvalidOperationException("Unsupported decoration group targeting geometry InvocationId.");
+                        if (inputs.ContainsKey(inst[i]))
+                            throw new InvalidOperationException("Unsupported decoration group targeting geometry system input.");
                     break;
                 default:
-                    if (HasUnsupportedUse(inst, varId, ptr[3]))
-                        throw new InvalidOperationException($"Unsupported non-load SSA use of geometry InvocationId (opcode {inst.OpCode}).");
+                    foreach (var input in inputs.Values)
+                    {
+                        uint scalarType = definitions[definitions[input.Id][1]][3];
+                        if (HasUnsupportedUse(inst, input.Id, scalarType))
+                            throw new InvalidOperationException($"Unsupported non-load SSA use of geometry {input.Kind} (opcode {inst.OpCode}).");
+                    }
                     break;
             }
         }
@@ -144,7 +163,7 @@ internal static class HlslGeometryInvocationInput
         // Per-vertex geometry inputs are arrays (including arrays of blocks).
         // Scalar system values such as PrimitiveId cannot supply the vertex array.
         bool IsVertexInput(uint id) =>
-            id != varId && definitions.TryGetValue(id, out var input)
+            !inputs.ContainsKey(id) && definitions.TryGetValue(id, out var input)
             && input.OpCode == OpVariable && input.WordCount == 4 && input[3] == StorageClass.Input
             && definitions.TryGetValue(input[1], out var type) && type.OpCode == OpTypePointer
             && type.WordCount == 4 && type[2] == StorageClass.Input
@@ -152,20 +171,28 @@ internal static class HlslGeometryInvocationInput
         if (!interfaceIds.Any(IsVertexInput))
             throw new InvalidOperationException("Geometry InvocationId requires another vertex input for SPIRV_Cross_Input.");
 
-        uint privatePtrId = module.AllocateId();
-        SpirvInstruction privatePtrInst = module.CreateInstruction(OpTypePointer, [
-            MakeInstructionWord(OpTypePointer, 4), privatePtrId, StorageClass.Private, ptr[3],
-        ]);
-        module.Instructions.Insert(module.Instructions.IndexOf(ptr) + 1, privatePtrInst);
-
-        varInst.SetWords([MakeInstructionWord(OpVariable, 4), privatePtrId, varId, StorageClass.Private]);
+        // Share a pointer declaration for equal scalar types, before the first use.
+        var privatePointers = new Dictionary<uint, uint>();
+        foreach (var variable in inputs.Keys.Select(id => definitions[id]).OrderBy(v => v.Offset))
+        {
+            uint scalar = definitions[variable[1]][3];
+            if (!privatePointers.TryGetValue(scalar, out uint pointer))
+            {
+                pointer = module.AllocateId();
+                privatePointers.Add(scalar, pointer);
+                module.Instructions.Insert(module.Instructions.IndexOf(variable), module.CreateInstruction(OpTypePointer,
+                    [MakeInstructionWord(OpTypePointer, 4), pointer, StorageClass.Private, scalar]));
+            }
+            variable[1] = pointer;
+            variable[3] = StorageClass.Private;
+        }
 
         // SPIR-V 1.4+ requires referenced Private variables in OpEntryPoint's interface;
         // earlier versions restrict OpEntryPoint's interface to Input/Output only.
         if (module.Header[1] < 0x00010400u)
         {
             uint[] newEntryWords = entry.Words[..interfaceStart].ToArray()
-                .Concat(interfaceIds.Where(id => id != varId))
+                .Concat(interfaceIds.Where(id => !inputs.ContainsKey(id)))
                 .ToArray();
             newEntryWords[0] = MakeInstructionWord(OpEntryPoint, checked((ushort)newEntryWords.Length));
             entry.SetWords(newEntryWords);
@@ -178,12 +205,12 @@ internal static class HlslGeometryInvocationInput
         {
             if (i.OpCode == OpFunction) inFunction = true;
             if (i.OpCode == OpFunctionEnd) inFunction = false;
-            return i.OpCode == OpDecorate && i[1] == varId || i.OpCode == OpNop && !inFunction;
+            return i.OpCode == OpDecorate && inputs.ContainsKey(i[1]) || i.OpCode == OpNop && !inFunction;
         });
 
-        byte[] rewritten = DebugNameInjector.Inject(module.ToBytes(), [new NamePatch(varId, sentinel)], Array.Empty<MemberNamePatch>());
-        string hlslType = scalar[3] == 0 ? "uint" : "int";
-        return (rewritten, new Plan(sentinel, parameter, hlslType, invocations));
+        var names = inputs.Values.Select(i => new NamePatch(i.Id, i.SentinelName)).ToArray();
+        byte[] rewritten = DebugNameInjector.Inject(module.ToBytes(), names, []);
+        return (rewritten, new Plan(inputs.Values.ToArray(), invocations));
     }
 
     // Only the pointer itself matters here. An unclassified operand matching
@@ -335,12 +362,6 @@ internal static class HlslGeometryInvocationInput
     public static string Restore(string source, Plan plan)
     {
         string mask = Mask(source);
-        string sentinel = Regex.Escape(plan.SentinelName);
-        var declarations = Regex.Matches(mask,
-            $@"(?m)^[ \t]*static\s+{Regex.Escape(plan.HlslType)}\s+{sentinel}(?:\s*=\s*0u?)?\s*;");
-        if (declarations.Count != 1 || !AtTopLevel(mask, declarations[0].Index))
-            throw new InvalidOperationException($"Emitted HLSL missing unique static declaration for '{plan.SentinelName}'.");
-
         var entries = Regex.Matches(mask, @"\bvoid\s+main\s*\((?<params>[^(){};]*)\)\s*\{");
         if (entries.Count != 1 || !AtTopLevel(mask, entries[0].Index))
             throw new InvalidOperationException("Expected a single geometry void main entry point.");
@@ -348,11 +369,23 @@ internal static class HlslGeometryInvocationInput
         Group parameters = entry.Groups["params"];
         if (parameters.Value.Split(',').Any(string.IsNullOrWhiteSpace) || Regex.IsMatch(parameters.Value, @"\bvoid\b"))
             throw new InvalidOperationException("Geometry main requires input parameters.");
-        if (Regex.IsMatch(mask, @":\s*SV_GSInstanceID[0-9]*\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
-            throw new InvalidOperationException("Geometry HLSL already declares SV_GSInstanceID.");
-        if (Regex.IsMatch(mask, $@"\b{Regex.Escape(plan.ParameterName)}\b") ||
-            Regex.IsMatch(parameters.Value, $@"\b{sentinel}\b"))
-            throw new InvalidOperationException("Geometry invocation parameter name collision.");
+        // An output PrimitiveId is legal even when the entry also consumes it.
+        string inputMask = Regex.Replace(mask, @"\bstruct\s+SPIRV_Cross_Output\s*\{[^{}]*\}\s*;", "");
+        foreach (var input in plan.Inputs)
+        {
+            string sentinel = Regex.Escape(input.SentinelName);
+            var declarations = Regex.Matches(mask,
+                $@"(?m)^[ \t]*static\s+{Regex.Escape(input.HlslType)}\s+{sentinel}(?:\s*=\s*0u?)?\s*;");
+            if (declarations.Count != 1 || !AtTopLevel(mask, declarations[0].Index))
+                throw new InvalidOperationException($"Emitted HLSL missing unique static declaration for '{input.SentinelName}'.");
+
+            if (Regex.IsMatch(input.Primitive ? inputMask : mask, $@":\s*{input.Semantic}[0-9]*\b",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+                throw new InvalidOperationException($"Geometry HLSL already declares {input.Semantic}.");
+            if (Regex.IsMatch(mask, $@"\b{Regex.Escape(input.ParameterName)}\b") ||
+                Regex.IsMatch(parameters.Value, $@"\b{sentinel}\b"))
+                throw new InvalidOperationException("Geometry system parameter name collision.");
+        }
 
         // Walk the entire attribute list backwards, independent of order and line breaks.
         int start = entry.Index;
@@ -382,20 +415,22 @@ internal static class HlslGeometryInvocationInput
         }
         if (!hasMax) throw new InvalidOperationException("Missing geometry maxvertexcount.");
         // The backend can reference the vertex type in geom_main as well as main.
-        var input = Regex.Match(mask, @"\bSPIRV_Cross_Input\b");
-        if (input.Success)
+        var inputType = Regex.Match(mask, @"\bSPIRV_Cross_Input\b");
+        if (inputType.Success)
         {
             var structs = Regex.Matches(mask, @"\bstruct\s+SPIRV_Cross_Input\s*\{(?<fields>[^{}]*)\}\s*;");
-            if (structs.Count != 1 || structs[0].Index > input.Index || !AtTopLevel(mask, structs[0].Index)
+            if (structs.Count != 1 || structs[0].Index > inputType.Index || !AtTopLevel(mask, structs[0].Index)
                 || !Regex.IsMatch(structs[0].Groups["fields"].Value, @"[\w\]]\s*;"))
                 throw new InvalidOperationException("Expected one nonempty top-level definition of struct SPIRV_Cross_Input.");
         }
 
         string newline = source.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
         int body = entry.Index + entry.Length;
-        string updated = source.Insert(body, $"{newline}    {plan.SentinelName} = {plan.ParameterName};")
-            .Insert(parameters.Index + parameters.Length, $", {plan.HlslType} {plan.ParameterName} : SV_GSInstanceID");
+        string assignments = string.Concat(plan.Inputs.Select(i => $"{newline}    {i.SentinelName} = {i.Value};"));
+        string arguments = string.Concat(plan.Inputs.Select(i => $", {i.ParameterType} {i.ParameterName} : {i.Semantic}"));
+        string updated = source.Insert(body, assignments).Insert(parameters.Index + parameters.Length, arguments);
         return !hasInstance && plan.Invocations is uint instances
+            && (instances > 1 || plan.Inputs.Any(i => !i.Primitive))
             ? updated.Insert(start, $"[instance({instances})]{newline}")
             : updated;
     }

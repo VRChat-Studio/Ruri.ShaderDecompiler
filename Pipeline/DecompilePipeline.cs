@@ -371,15 +371,15 @@ internal sealed class DecompilePipeline
             {
                 (emitSpirv, positionInputLocation) = LegacyDx11GeometryPositionInput.Lower(emitSpirv);
             }
-            (emitSpirv, HlslGeometryInvocationInput.Plan? invocationPlan) = HlslGeometryInvocationInput.Lower(emitSpirv);
+            (emitSpirv, HlslGeometrySystemInputs.Plan? systemInputs) = HlslGeometrySystemInputs.Lower(emitSpirv);
             source = _driver.Emit(emitSpirv, plan);
             if (source is not null && positionInputLocation is uint sentinelLocation)
             {
                 source = LegacyDx11GeometryPositionInput.RestoreSemantic(source, sentinelLocation);
             }
-            if (source is not null && invocationPlan is not null)
+            if (source is not null && systemInputs is not null)
             {
-                source = HlslGeometryInvocationInput.Restore(source, invocationPlan);
+                source = HlslGeometrySystemInputs.Restore(source, systemInputs);
             }
         }
         else

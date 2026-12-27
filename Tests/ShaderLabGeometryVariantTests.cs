@@ -150,6 +150,18 @@ public sealed partial class ShaderLabVariantTests
         return pass;
     }
 
+    [Fact]
+    public void StandalonePrimitiveIdLinksWithoutEntryEdits()
+    {
+        var pass = EmissionPass("entry_stream.Append(o);");
+        var gs = pass.ProgGeometry!.SubPrograms.Single();
+        string source = gs.SourceCode!.Replace(" entry_stream)", " entry_stream, uint _ruri_geometry_primitive_id : SV_PrimitiveID)");
+        gs.SourceCode = source;
+        var result = LegacyDx11GeometryInterfaceLinker.Link(pass, allowPadding: false);
+        Assert.True(result.Success, result.Diagnostic);
+        Assert.Equal(source, gs.SourceCode);
+    }
+
     private static void AssertEmissionRejected(UnitySerializedPass pass)
     {
         var rows = pass.EnumerateProgramSlots().SelectMany(slot => slot.Program.SubPrograms).ToArray();
