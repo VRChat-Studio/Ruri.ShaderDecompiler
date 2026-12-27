@@ -16,7 +16,7 @@ namespace Ruri.ShaderTools.Spirv.ConstantBuffers;
 /// unusual index pattern degrades to "no member matched" instead of failing the
 /// entire buffer.
 /// </summary>
-internal sealed class SlotExpression
+internal sealed record SlotExpression
 {
     public int ConstantRegisterOffset { get; init; }
     public uint DynamicIndexId { get; init; }
@@ -27,6 +27,7 @@ internal sealed class SlotExpression
     public uint? IndexMask { get; init; }
     public uint? IndexMaximum { get; init; }
 
+    public bool IsOpaque { get; init; }
     public bool IsStatic => DynamicIndexId == 0;
 }
 

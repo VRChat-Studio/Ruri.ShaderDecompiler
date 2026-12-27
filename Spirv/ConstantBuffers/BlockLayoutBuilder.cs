@@ -19,7 +19,8 @@ internal static class BlockLayoutBuilder
     {
         ConstantBufferParameter symbol = block.Symbol;
 
-        int byteCeiling = block.ArrayLength * 16;
+        if (block.ArrayLength is <= 0 or > 4096) return null;
+        long byteCeiling = block.ArrayLength * 16L;
         var members = new List<BlockMemberLayout>();
 
         foreach (NumericShaderParameter numeric in symbol.AllNumericParameters.OrderBy(static p => p.Index))
@@ -43,8 +44,8 @@ internal static class BlockLayoutBuilder
         // Validate against the complete metadata before adding holes. A field
         // dropped by this permutation cannot justify shortening its storage.
         int declaredCount = symbol.MatrixParameters.Length + symbol.VectorParameters.Length + symbol.StructParameters.Length;
-        bool usableSize = !symbol.IsPartialCB && symbol.Size > 0 && symbol.Size % 16 == 0
-            && symbol.Size < byteCeiling && members.Count == declaredCount
+        bool usableSize = symbol.Size > 0 && symbol.Size % 16 == 0
+            && symbol.Size <= byteCeiling && members.Count == declaredCount
             && members.All(member => member.ByteOffset <= symbol.Size - member.SpanBytes)
             && symbol.StructParameters.All(s => s.StructSize > 0
                 && s.Index + (long)s.StructSize * Math.Max(1, s.ArraySize) <= symbol.Size);
@@ -58,34 +59,20 @@ internal static class BlockLayoutBuilder
 
         // The stage checks the candidate size against actual reads before
         // materialising the tail and its type/index constants.
-        int byteEnd = members.Count == 0 ? 0 : members.Max(static m => m.ByteOffset + m.SpanBytes);
+        long byteEndLong = members.Count == 0 ? 0 : members.Max(static m => m.ByteOffset + m.SpanBytes);
+        if (byteEndLong > byteCeiling) return null;
         return new BlockLayout
         {
             Members = members,
-            RequiredRegisterCount = (byteEnd + 15) / 16,
+            RequiredRegisterCount = (int)((byteEndLong + 15L) / 16L),
             SerializedRegisterCount = usableSize ? symbol.Size / 16 : null,
         };
     }
 
-    /// <summary>
-    /// Registers a member starting at <paramref name="byteOffset"/> occupies.
-    /// Matrices are counted by column because cbuffer packing gives each column
-    /// its own register regardless of row count.
-    /// </summary>
-    public static int RequiredRegisterCount(int byteOffset, MemberShape shape)
-    {
-        if (shape.Kind == MemberShapeKind.Matrix)
-        {
-            return Math.Max(1, shape.Columns * Math.Max(shape.ArrayLength, 1));
-        }
+    private static int RequiredRegisterCount(int byteOffset, MemberShape shape)
+        => (int)((byteOffset % 16 + shape.DeclaredByteSize + 15L) / 16L);
 
-        int startRegister = byteOffset / 16;
-        int endByteOffset = byteOffset + Math.Max(shape.DeclaredByteSize, 4);
-        int endRegister = Math.Max(startRegister + 1, (endByteOffset + 15) / 16);
-        return endRegister - startRegister;
-    }
-
-    private static BlockMemberLayout? TryCreateNumericMember(NumericShaderParameter symbol, int byteCeiling)
+    private static BlockMemberLayout? TryCreateNumericMember(NumericShaderParameter symbol, long byteCeiling)
     {
         if (symbol.Index < 0 || symbol.Index >= byteCeiling)
         {
@@ -93,7 +80,7 @@ internal static class BlockLayoutBuilder
         }
 
         MemberShape? shape = TryCreateShape(symbol);
-        if (shape is null)
+        if (shape is null || shape.DeclaredByteSize > int.MaxValue)
         {
             return null;
         }
@@ -102,6 +89,7 @@ internal static class BlockLayoutBuilder
         {
             Name = symbol.Name ?? string.Empty,
             ByteOffset = symbol.Index,
+            IsSynthesized = false,
             Metadata = symbol,
             Shape = shape,
             RegisterOffset = symbol.Index / 16,
@@ -109,7 +97,7 @@ internal static class BlockLayoutBuilder
         };
     }
 
-    private static BlockMemberLayout? TryCreateStructMember(StructParameter symbol, int byteCeiling)
+    private static BlockMemberLayout? TryCreateStructMember(StructParameter symbol, long byteCeiling)
     {
         bool hasMembers = symbol.VectorMembers.Length > 0 || symbol.MatrixMembers.Length > 0;
         if (symbol.Index < 0 || symbol.Index >= byteCeiling || !hasMembers)
@@ -121,7 +109,7 @@ internal static class BlockLayoutBuilder
         // struct-relative here so the access translator can reason about a struct
         // element independently of where the struct sits.
         var children = new List<BlockMemberLayout>();
-        int structEnd = Math.Min(byteCeiling, symbol.Index + Math.Max(symbol.StructSize, 0));
+        long structEnd = Math.Min(byteCeiling, (long)symbol.Index + Math.Max(symbol.StructSize, 0));
 
         foreach (NumericShaderParameter child in symbol.AllNumericMembers.OrderBy(static p => p.Index))
         {
@@ -131,7 +119,7 @@ internal static class BlockLayoutBuilder
             }
 
             MemberShape? childShape = TryCreateShape(child);
-            if (childShape is null)
+            if (childShape is null || child.Index + childShape.DeclaredByteSize > byteCeiling)
             {
                 // A child we cannot type means we cannot type the struct — a
                 // partially-typed struct would silently mis-address every member
@@ -144,6 +132,7 @@ internal static class BlockLayoutBuilder
             {
                 Name = child.Name ?? string.Empty,
                 ByteOffset = localOffset,
+                IsSynthesized = false,
                 Metadata = child,
                 Shape = childShape,
                 RegisterOffset = localOffset / 16,
@@ -166,26 +155,29 @@ internal static class BlockLayoutBuilder
         // byte layout exactly as compiled and leave nothing to re-derive.
         LayoutGapFiller.FillInteriorGaps(children);
 
-        int elementSize = children.Max(static c => c.ByteOffset + c.SpanBytes);
+        long elementSize = children.Max(static c => c.ByteOffset + c.SpanBytes);
+        if (elementSize > byteCeiling) return null;
         int arrayLength = Math.Max(symbol.ArraySize, 1);
 
         var shape = new MemberShape
         {
             Kind = MemberShapeKind.Struct,
             StructName = symbol.Name,
-            StructByteSize = elementSize,
+            StructByteSize = (int)elementSize,
             StructMembers = children,
             ArrayLength = arrayLength,
         };
         shape.DeclaredByteSize = arrayLength * shape.StructElementStride;
+        if (shape.DeclaredByteSize > int.MaxValue) return null;
 
         return new BlockMemberLayout
         {
             Name = symbol.Name,
+            IsSynthesized = false,
             ByteOffset = symbol.Index,
             Shape = shape,
             RegisterOffset = symbol.Index / 16,
-            RegisterCount = Math.Max(1, shape.DeclaredByteSize / 16),
+            RegisterCount = RequiredRegisterCount(symbol.Index, shape),
         };
     }
 
@@ -233,9 +225,9 @@ internal static class BlockLayoutBuilder
         _ => null,
     };
 
-    private static int DeclaredByteSize(NumericShaderParameter symbol)
+    private static long DeclaredByteSize(NumericShaderParameter symbol)
     {
-        int arrayLength = Math.Max(symbol.ArraySize, 1);
+        long arrayLength = Math.Max(symbol.ArraySize, 1);
         return symbol.IsMatrix
             ? symbol.ColumnCount * 16 * arrayLength
             : arrayLength > 1 ? 16 * arrayLength : symbol.RowCount * symbol.ColumnCount * 4;

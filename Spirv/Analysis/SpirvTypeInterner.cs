@@ -3,12 +3,6 @@ namespace Ruri.ShaderTools.Spirv.Analysis;
 // Find-or-create for SPIR-V type and constant declarations, backed by an index
 // instead of a module scan.
 //
-// Every `Ensure*` below used to be a full walk of the instruction list. Two of
-// them ran inside loops — the uint-constant lookup is called once per integer in
-// `[0, maxTranslationIndex]` for every rewritten constant buffer, and the
-// uniform-pointer lookup once per member type per plan — which is where a large
-// UB (a 256-element light array, say) turned a linear job into a quadratic one.
-//
 // TWO INTERNING POLICIES coexist here, and the difference is load-bearing:
 //
 //   * scalars / vectors / matrices  — LAST declaration in the module wins.
@@ -295,41 +289,5 @@ internal sealed class SpirvTypeInterner
             [SpvOpCode.MakeInstructionWord(SpvOpCode.OpConstant, 4), uintTypeId, id, value]));
         _constants[(uintTypeId, value)] = id;
         return id;
-    }
-
-    /// <summary>
-    /// The constants 0 through <paramref name="last"/>, indexed by value: the ids,
-    /// the order they are minted in and the module they leave are what calling
-    /// <see cref="InternUIntConstant"/> for each value in turn gives, with the new
-    /// ones inserted together.
-    /// </summary>
-    public uint[] InternUIntConstantRange(int last)
-    {
-        ArgumentOutOfRangeException.ThrowIfNegative(last);
-        uint uintTypeId = EnsureUInt();
-        uint[] ids = new uint[last + 1];
-        List<SpirvInstruction> minted = new();
-        for (int index = 0; index <= last; index++)
-        {
-            uint value = (uint)index;
-            if (_constants.TryGetValue((uintTypeId, value), out uint existing) && existing != 0)
-            {
-                ids[index] = existing;
-                continue;
-            }
-
-            uint id = _module.AllocateId();
-            minted.Add(_module.CreateInstruction(SpvOpCode.OpConstant,
-                [SpvOpCode.MakeInstructionWord(SpvOpCode.OpConstant, 4), uintTypeId, id, value]));
-            _constants[(uintTypeId, value)] = id;
-            ids[index] = id;
-        }
-
-        if (minted.Count > 0)
-        {
-            _module.AppendConstants(minted);
-        }
-
-        return ids;
     }
 }

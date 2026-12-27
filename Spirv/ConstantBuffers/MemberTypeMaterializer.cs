@@ -51,7 +51,7 @@ internal static class MemberTypeMaterializer
         // expressed with either HLSL packing layout or packoffset".
         int stride = shape.Kind switch
         {
-            MemberShapeKind.Struct => shape.StructElementStride,
+            MemberShapeKind.Struct => (int)shape.StructElementStride,
             MemberShapeKind.Matrix => shape.Columns * 16,
             _ => 16,
         };

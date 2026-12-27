@@ -1,4 +1,4 @@
-"""Round-trip stripped DXBC through the public CLI and read FXC's SM5 reflection."""
+"""Round-trip stripped DXBC through the public CLI and read FXC's SM4/SM5 reflection."""
 
 import json
 import os
@@ -56,7 +56,7 @@ SYMBOLS = {
 
 
 def reflect(dxbc):
-    # Offsets in the SM5 RDEF chunk are relative to the start of its payload.
+    # Offsets in the RDEF chunk are relative to the start of its payload.
     count, = struct.unpack_from("<I", dxbc, 28)
     chunks = struct.unpack_from(f"<{count}I", dxbc, 32)
     start = next(p for p in chunks if dxbc[p:p + 4] == b"RDEF") + 8
@@ -68,6 +68,7 @@ def reflect(dxbc):
     cb_count, cb_table, resource_count, resource_table = struct.unpack_from("<4I", data)
     # SM 5.1 appends register space and range ID to each resource record.
     resource_stride = 40 if data[16:18] == b"\x01\x05" else 32
+    member_stride = 24 if data[17] == 4 else 40
     bindings, buffers = {}, {}
     for i in range(resource_count):
         symbol, kind, slot = struct.unpack_from("<II12xI", data, resource_table + i * resource_stride)
@@ -77,7 +78,7 @@ def reflect(dxbc):
         symbol, fields, table, size = struct.unpack_from("<4I", data, cb_table + i * 24)
         members = {}
         for j in range(fields):
-            member, offset, span, type_at = struct.unpack_from("<III4xI", data, table + j * 40)
+            member, offset, span, type_at = struct.unpack_from("<III4xI", data, table + j * member_stride)
             shape, _, rows, columns, elements = struct.unpack_from("<5H", data, type_at)
             members[name(member)] = (offset, span, shape, rows, columns, elements)
         buffers[name(symbol)] = size, members
@@ -111,7 +112,7 @@ class StereoReflection(unittest.TestCase):
             (work / "symbols.json").write_text(json.dumps(symbols), encoding="ascii")
 
             def compile_shader(name, model, *options):
-                fxc = [FXC, "/nologo", "/T", f"vs_5_{model % 10}", "/E", "main"]
+                fxc = [FXC, "/nologo", "/T", f"vs_{model // 10}_{model % 10}", "/E", "main"]
                 if expected_reads is not None:
                     fxc.extend(["/Fc", f"{name}.asm"])
                 subprocess.run([*fxc, *options, "/Fo", f"{name}.dxbc", f"{name}.hlsl"],
@@ -224,33 +225,80 @@ class StereoReflection(unittest.TestCase):
         self.assertEqual(buffers[name][0], 16)
         self.assertEqual([buffers[name][1][field][:2] for field in fields], [(0, 4), (4, 4)])
 
-    def test_matrix_and_vector_indexed_by_the_same_uniform(self):
-        for width, slot, length, expected in [(3, 64, 2, 1088), (4, 66, 2, 1088), (4, 64, 3, 65536)]:
-            with self.subTest(width=width, slot=slot, length=length):
-                shader = f"""
-                cbuffer Views : register(b3) {{
-                    column_major float4x4 Transforms[2] : packoffset(c24);
-                    float{width} Origins[{length}] : packoffset(c{slot});
-                }};
-                cbuffer Camera : register(b2) {{ uint Index; }};
-                float4 main(float4 pos : POSITION) : SV_Position {{
-                    return mul(Transforms[Index], pos) + Origins[Index].xyzz;
-                }}
-                """
-                symbols = {
-                    "BufferBindingParameters": [{"Name": "Views", "Index": 3}, {"Name": "Camera", "Index": 2}],
-                    "ConstantBufferParameters": [{"Name": "Views", "Size": 1088, "MatrixParameters": [
-                        {"Name": "Transforms", "Type": "Float", "Index": 384, "RowCount": 4,
-                         "ColumnCount": 4, "IsMatrix": True, "ArraySize": 2}], "VectorParameters": [
-                        {"Name": "Origins", "Type": "Float", "Index": slot * 16,
-                         "Dim": width, "ColumnCount": 1, "ArraySize": length}]}],
-                }
-                _, buffers = self.round_trip(False, shader, symbols)
-                size, fields = buffers["Views"]
-                self.assertEqual(size, expected)
-                self.assertEqual(fields["Transforms"], (384, 128, 3, 4, 4, 2))
-                self.assertEqual(fields["Origins"][0], slot * 16)
-                self.assertEqual(fields["Origins"][-1], length)
+    def test_matrix_and_vector_array_extents(self):
+        for model in (40, 50, 51):
+            for width, slot, length, index in [(3, 64, 2, "Index"), (4, 66, 2, "Other"), (4, 64, 3, "Other")]:
+                with self.subTest(model=model, width=width, slot=slot, length=length):
+                    shader = f"""
+                    cbuffer Views : register(b3) {{
+                        column_major float4x4 Transforms[2] : packoffset(c24);
+                        float{width} Origins[{length}] : packoffset(c{slot});
+                    }};
+                    cbuffer Camera : register(b2) {{ uint Index; uint Other; }};
+                    float4 main(float4 pos : POSITION) : SV_Position {{
+                        return mul(Transforms[Index], pos) + Origins[{index}].xyzz;
+                    }}
+                    """
+                    symbols = {
+                        "BufferBindingParameters": [{"Name": "Views", "Index": 3}, {"Name": "Camera", "Index": 2}],
+                        "ConstantBufferParameters": [{"Name": "Views", "Size": 1088, "MatrixParameters": [
+                            {"Name": "Transforms", "Type": "Float", "Index": 384, "RowCount": 4,
+                             "ColumnCount": 4, "IsMatrix": True, "ArraySize": 2}], "VectorParameters": [
+                            {"Name": "Origins", "Type": "Float", "Index": slot * 16,
+                             "Dim": width, "ColumnCount": 1, "ArraySize": length}]}],
+                    }
+                    bindings, buffers = self.round_trip(False, shader, symbols, source_model=model, target_model=model)
+                    self.assertEqual(bindings["Views"], 3)
+                    size, fields = buffers["Views"]
+                    self.assertEqual(size, 1088)
+                    self.assertEqual(fields["Transforms"], (384, 128, 3, 4, 4, 2))
+                    self.assertEqual(fields["Origins"][0], slot * 16)
+                    self.assertEqual(fields["Origins"][-1], length)
+                    if slot == 64 and length == 2:
+                        self.assertEqual(fields["buffer_Views_Unmapped_at_1056"][:2], (1056, 32))
+
+    def test_vector_only_dynamic_access_preserves_real_tail(self):
+        shader = """
+        cbuffer LightVolumeUniforms : register(b3) { float4 Lights[12] : packoffset(c8); };
+        cbuffer Camera : register(b2) { uint Index; };
+        float4 main() : SV_Position { return Lights[Index]; }
+        """
+        symbols = {
+            "BufferBindingParameters": [{"Name": "LightVolumeUniforms", "Index": 3}],
+            "ConstantBufferParameters": [{"Name": "LightVolumeUniforms", "Size": 352, "VectorParameters": [
+                {"Name": "Lights", "Type": "Float", "Index": 128, "Dim": 4, "ColumnCount": 1, "ArraySize": 12}]}],
+        }
+        for model in (40, 50, 51):
+            with self.subTest(model=model):
+                bindings, buffers = self.round_trip(False, shader, symbols, source_model=model, target_model=model)
+                self.assertEqual(bindings["LightVolumeUniforms"], 3)
+                size, fields = buffers["LightVolumeUniforms"]
+                self.assertEqual(size, 352)
+                self.assertEqual(fields["Lights"], (128, 192, 1, 1, 4, 12))
+                self.assertEqual(fields["buffer_LightVolumeUniforms_Unmapped_at_320"][:2], (320, 32))
+
+    def test_flexible_instance_storage_requires_a_bound(self):
+        shader = """
+        struct Instance { float4 Tint; };
+        cbuffer UnityInstancing_PerDraw0 : register(b3) { Instance Props[2]; };
+        cbuffer Draw : register(b2) { uint Base; };
+        float4 main(uint id : SV_InstanceID) : SV_Position { return Props[id + Base].Tint; }
+        """
+        name = "UnityInstancing_PerDraw0"
+        symbols = {
+            "BufferBindingParameters": [{"Name": name, "Index": 3}],
+            "ConstantBufferParameters": [{"Name": name, "Size": 32, "StructParameters": [
+                {"Name": "Props", "Index": 0, "ArraySize": 2, "StructSize": 16, "VectorMembers": [
+                    {"Name": "Tint", "Type": "Float", "Index": 0, "Dim": 4, "ColumnCount": 1}]}]}],
+        }
+        for model in (40, 50, 51):
+            with self.subTest(model=model):
+                bindings, buffers = self.round_trip(False, shader, symbols, source_model=model, target_model=model)
+                self.assertEqual(bindings[name], 3)
+                size, fields = buffers[name]
+                self.assertEqual(size, 65536)
+                self.assertEqual(fields["Props"][-1], 2)
+                self.assertEqual(fields[f"buffer_{name}_Unmapped"][:2], (32, 4094 * 16))
 
     def test_instance_bit_and_uniform_eye_paths(self):
         for instanced in (True, False):

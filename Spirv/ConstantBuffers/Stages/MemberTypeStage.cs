@@ -1,3 +1,5 @@
+using Ruri.ShaderTools.Spirv.Analysis;
+
 namespace Ruri.ShaderTools.Spirv.ConstantBuffers.Stages;
 
 /// <summary>
@@ -9,13 +11,14 @@ namespace Ruri.ShaderTools.Spirv.ConstantBuffers.Stages;
 /// look constants up BY VALUE — it never mints them mid-translation, because
 /// doing so would mutate the module while a validation pass is reasoning about
 /// it. Any index whose constant is missing simply fails to translate, which
-/// would sink an otherwise perfectly rewritable buffer for no reason. So every
-/// index the layout could possibly produce is declared up front.
+/// would sink an otherwise perfectly rewritable buffer for no reason. Resolve the actual chains
+/// first so unused elements require no index constants.
 /// </summary>
 internal static class MemberTypeStage
 {
     public static void Run(StructuringContext context)
     {
+        var uses = OperandUseIndex.Build(context.Module);
         var survived = new List<BlockRewritePlan>(context.Plans.Count);
 
         foreach (BlockRewritePlan plan in context.Plans)
@@ -26,7 +29,7 @@ internal static class MemberTypeStage
                 continue;
             }
 
-            IndexConstants.Declare(context, plan.Layout);
+            IndexConstants.Declare(context, plan, uses);
             survived.Add(plan);
         }
 

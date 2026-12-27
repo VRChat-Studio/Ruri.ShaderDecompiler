@@ -454,14 +454,226 @@ public sealed class StereoBufferTests
     }
 
     [Fact]
-    public void AnUnboundedVectorIndexCannotBorrowAnUnusedMatrixArrayBound()
+    public void AnIndependentVectorIndexUsesItsOwnDeclaredArray()
     {
         var symbols = Vectors("Views", 192, new VectorParameter("Origins", ShaderParamType.Float, 128, 2, 4));
         symbols.ConstantBufferParameters[0].MatrixParameters =
             [new("Transforms", ShaderParamType.Float, 0, 2, 4, 4)];
         var source = Emit(FlatVertex(slot: 8, indexed: true), symbols).SourceCode;
         Assert.Matches(@"float4 Origins\[2u?\] : packoffset\(c8\)", source);
-        Assert.Matches(@"Unmapped\[4086u?\] : packoffset\(c10\)", source);
+        Assert.Matches(@"Unmapped\[2u?\] : packoffset\(c10\)", source);
+    }
+
+    [Theory]
+    [InlineData(40)]
+    [InlineData(50)]
+    [InlineData(51)]
+    public void IndependentMatrixAndVectorLoadsRetainTheTwoRegisterTail(uint model)
+    {
+        var symbols = Vectors("UnityStereoGlobals", 1088, new VectorParameter("Origins", ShaderParamType.Float, 1024, 2, 4));
+        symbols.ConstantBufferParameters[0].MatrixParameters =
+            [new("Transforms", ShaderParamType.Float, 384, 2, 4, 4)];
+        var result = Emit(FlatVertex(slot: 24, indexed: true, stride: 4, secondSlot: 64), symbols, model);
+        Assert.Contains("Unmapped_at_1056[2u] : packoffset(c66)", result.SourceCode);
+        var module = SpirvModule.Parse(result.FinalSpirv!);
+        var reads = module.Instructions.Where(i => i.OpCode == OpAccessChain).ToArray();
+        Assert.Contains(reads, i => i[5] == 22 && i.WordCount == 8);
+        Assert.Contains(reads, i => i[5] == 27 && i.WordCount == 6);
+    }
+
+    [Theory]
+    [InlineData("LightVolumeUniforms", 40)]
+    [InlineData("UnityLighting", 50)]
+    public void CompleteAndPartialRecordsWithTheSameSizeCanEstablishExtent(string name, uint model)
+    {
+        var symbols = Vectors(name, 64, new VectorParameter("Values", ShaderParamType.Float, 0, 2, 4));
+        symbols.ConstantBufferParameters[0].IsPartialCB = true;
+        symbols.ConstantBufferParameters.Add(new() { Name = name, Size = 64 });
+        var result = Emit(FlatVertex(indexed: true), symbols, model);
+        Assert.Matches(@"Unmapped\[2u?\] : packoffset\(c2\)", result.SourceCode);
+    }
+
+    [Theory]
+    [InlineData(0, 2)]
+    [InlineData(1, 1)]
+    public void UnboundedScaledOrShiftedIndexKeepsBackingStorage(uint offset, uint stride)
+    {
+        var symbols = Vectors("Values", 32, new VectorParameter("Colors", ShaderParamType.Float, 0, 2, 4));
+        var result = Emit(FlatVertex(slot: offset, indexed: true, stride: stride), symbols);
+        Assert.Contains("Unmapped[4094u] : packoffset(c2)", result.SourceCode);
+    }
+
+    [Theory]
+    [InlineData("affine", 23u, 2, 1, false)]
+    [InlineData("opaque", 26u, 1, 0, true)]
+    [InlineData("float", 28u, 1, 0, false)]
+    [InlineData("float-add", 28u, 1, 0, true)]
+    public void BitcastOfTheActualRegisterExpressionPreservesItsSource(string kind, uint id, int stride, int offset, bool opaque)
+    {
+        bool affine = kind == "affine";
+        var bytes = FlatVertex(slot: affine ? 1u : 0, indexed: true, mask: affine ? 1u : null,
+            stride: affine ? 2u : 1, cast: kind);
+        var module = SpirvModule.Parse(bytes);
+        var chain = Assert.Single(module.Instructions, i => i.OpCode == OpAccessChain);
+        Assert.Equal(28u, chain[5]);
+        Assert.True(FlatAccessChainParser.TryParse(chain, ConstantValueMap.Build(module), ResultIdTable.Build(module), out var path));
+        Assert.Equal(id, path.Slot.DynamicIndexId);
+        Assert.Equal(opaque, path.Slot.IsOpaque);
+        Assert.Null(path.Slot.IndexMask);
+        Assert.Equal(affine ? 1u : (uint?)null, path.Slot.IndexMaximum);
+        Assert.Equal(stride, path.Slot.DynamicIndexStride);
+        Assert.Equal(offset, path.Slot.ConstantRegisterOffset);
+
+        int length = affine ? 4 : 2;
+        var symbols = Vectors("Views", length * 16, new VectorParameter("Colors", ShaderParamType.Float, 0, length, 4));
+        var result = Emit(bytes, symbols);
+        if (opaque) Assert.Contains("Unmapped[4094u] : packoffset(c2)", result.SourceCode);
+        else Assert.DoesNotContain("Unmapped", result.SourceCode);
+        var rewritten = SpirvModule.Parse(result.FinalSpirv!);
+        var read = Assert.Single(rewritten.Instructions, i => i.OpCode == OpAccessChain);
+        if (!affine) Assert.Equal(id, read[5]);
+        else
+        {
+            var definitions = ResultIdTable.Build(rewritten);
+            var add = definitions.DefinitionOf(read[5])!;
+            Assert.Equal(OpIAdd, add.OpCode);
+            var multiply = definitions.DefinitionOf(add[3])!;
+            Assert.Equal(OpIMul, multiply.OpCode);
+            Assert.Equal(id, multiply[3]);
+            Assert.Single(rewritten.Instructions, i => i.OpCode == OpBitwiseAnd);
+        }
+    }
+
+    [Theory]
+    [InlineData(3, 32)]
+    [InlineData(4, 64)]
+    public void TruncatedOrWideBitcastsCannotSupplyAnIndexBound(int words, uint bits)
+    {
+        var module = SpirvModule.Parse(FlatVertex(indexed: true, mask: 1, cast: "affine"));
+        var cast = module.Instructions.Single(i => i.OpCode == OpBitcast);
+        module.Instructions.Single(i => i.OpCode == OpTypeInt && i[1] == cast[1])[2] = bits;
+        if (words == 3) cast.SetWords([MakeInstructionWord(OpBitcast, 3), cast[1], cast[2]]);
+        var chain = module.Instructions.Single(i => i.OpCode == OpAccessChain);
+        Assert.True(FlatAccessChainParser.TryParse(chain, ConstantValueMap.Build(module), ResultIdTable.Build(module), out var path));
+        Assert.Equal(cast[2], path.Slot.DynamicIndexId);
+        Assert.True(path.Slot.IsOpaque);
+        Assert.Null(path.Slot.IndexMaximum);
+        Assert.Null(path.Slot.IndexMask);
+    }
+
+    [Theory]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    public void GuardedVolumeIndicesRequireBothTheLoopLimitAndANonzeroCount(bool reverseGuard, bool allowZero, bool shrinks)
+    {
+        // for (i = 0; i < min(count, 32); ++i) read Values[6*i+4].
+        // On exit a select chooses count-1 over a sentinel from the other arm.
+        var module = SpirvModule.Parse(FlatVertex(indexed: true, stride: 6, slot: 4));
+        var ops = module.Instructions;
+        SpirvInstruction Op(ushort code, params uint[] operands) => module.CreateInstruction(code,
+            [MakeInstructionWord(code, (ushort)(operands.Length + 1)), .. operands]);
+        ops.Insert(1, Op(OpExtInstImport, 31, 0x4c534c47, 0x6474732e, 0x3035342e, 0)); // GLSL.std.450
+        ops.InsertRange(ops.FindIndex(i => i.OpCode == OpFunction), [
+            Op(OpTypeBool, 32), Op(OpConstant, 5, 33, 32), Op(OpConstant, 5, 34, 1),
+            Op(OpConstant, 5, 35, uint.MaxValue), Op(OpConstantTrue, 32, 36), Op(OpConstantFalse, 32, 37),
+        ]);
+        var mul = ops.Single(i => i.OpCode == OpIMul);
+        mul[3] = 42;
+        ops.InsertRange(ops.IndexOf(mul), [
+            Op(OpExtInst, 5, 38, 31, 38, 22, 33), // UMin
+            Op(171, 32, 39, 38, 6), // count != 0
+            Op(247, 58, 0), Op(OpBranchConditional, allowZero ? 36u : 39u, 48, 58),
+            Op(OpLabel, 48), Op(OpBranch, 41),
+            Op(OpLabel, 41), Op(OpPhi, 5, 42, 6, 48, 43, 46),
+            Op(178, 32, 44, 38, 42), // count <= i
+            Op(246, 47, 46, 0), Op(OpBranchConditional, 44, reverseGuard ? 45u : 47u, reverseGuard ? 47u : 45u),
+            Op(OpLabel, 45),
+        ]);
+        ops.InsertRange(ops.FindIndex(i => i.OpCode == 253), [
+            Op(OpBranch, 46), Op(OpLabel, 46), Op(OpIAdd, 5, 43, 42, 34), Op(OpBranch, 41),
+            Op(OpLabel, 47), Op(247, 53, 0), Op(OpBranchConditional, 44, 51, 52),
+            Op(OpLabel, 51), Op(OpBranch, 53), Op(OpLabel, 52), Op(OpBranch, 53),
+            Op(OpLabel, 53), Op(OpPhi, 32, 54, 36, 51, 37, 52), Op(OpPhi, 5, 55, 35, 51, 34, 52),
+            Op(OpISub, 5, 56, 38, 34), Op(OpSelect, 5, 57, 54, 56, 55),
+            Op(OpIMul, 5, 61, 57, 14), Op(OpAccessChain, 11, 62, 50, 6, 61),
+            Op(OpLoad, 4, 63, 62), Op(OpStore, 19, 63), Op(OpBranch, 58), Op(OpLabel, 58),
+        ]);
+        var symbols = Vectors("LightVolumeUniforms", 3072, new VectorParameter("Values", ShaderParamType.Float, 0, 192, 4));
+        var result = Emit(module.ToBytes(), symbols);
+        if (shrinks) Assert.Contains("using serialized size 3072 bytes", result.StructuringLog);
+        else Assert.Contains("Unmapped[3904u] : packoffset(c192)", result.SourceCode);
+    }
+
+    [Fact]
+    public void StructArrayCannotUseAnOversizedRecoveredBitField()
+    {
+        var symbols = Vectors("Instances", 32);
+        symbols.ConstantBufferParameters[0].StructParameters =
+            [new("Props", 0, 2, 16, [new("Tint", ShaderParamType.Float, 0, 4)], [])];
+        var module = SpirvModule.Parse(FlatVertex(indexed: true, mask: 2));
+        module.Instructions.Single(i => i.OpCode == OpBitwiseAnd).SetWords(
+            [MakeInstructionWord(OpBitFieldInsert, 7), 5, 23, 6, 22, 6, 9]);
+        var result = Emit(module.ToBytes(), symbols);
+        Assert.Contains("rewrite validation failed", result.StructuringLog);
+        Assert.DoesNotContain(".Tint", result.SourceCode);
+    }
+
+    [Fact]
+    public void DerivedConstantsAreDeclaredOnlyAfterResolvingTheLayout()
+    {
+        // The source constants are 24 and 36. Resolving a matrix array at c8
+        // produces multiplier 6 and addend 7, neither present in the input.
+        var symbols = Vectors("Views", 1024);
+        symbols.ConstantBufferParameters[0].MatrixParameters = [new("Transforms", ShaderParamType.Float, 128, 14, 4, 4)];
+        var bytes = FlatVertex(slot: 36, indexed: true, stride: 24, mask: 1);
+        var input = SpirvModule.Parse(bytes);
+        var constants = ConstantValueMap.Build(input);
+        Assert.False(constants.TryGetId(6, out _));
+        Assert.False(constants.TryGetId(7, out _));
+        var result = Emit(bytes, symbols);
+        Assert.Contains("using serialized size 1024 bytes", result.StructuringLog);
+        var module = SpirvModule.Parse(result.FinalSpirv!);
+        var values = ConstantValueMap.Build(module);
+        Assert.True(values.TryGetId(6, out _));
+        Assert.True(values.TryGetId(7, out _));
+        Assert.Single(module.Instructions, i => i.OpCode == OpBitwiseAnd);
+    }
+
+    [Fact]
+    public void SparseConstantsIncludeHighLocalElementsWithoutDeclaringTheRange()
+    {
+        var symbols = Vectors("Views", 65536, new VectorParameter("Colors", ShaderParamType.Float, 32, 4094, 4));
+        var result = Emit(FlatVertex(slot: 4095, lane: 2), symbols);
+        var module = SpirvModule.Parse(result.FinalSpirv!);
+        var read = Assert.Single(module.Instructions, i => i.OpCode == OpAccessChain);
+        var constants = ConstantValueMap.Build(module);
+        Assert.Equal(4093u, constants.IdToValue[read[5]]);
+        Assert.Equal(2u, constants.IdToValue[read[6]]);
+        Assert.InRange(constants.IdToValue.Count, 1, 16);
+    }
+
+    [Fact]
+    public void OversizedDeclarationsCannotWrapIntoSmallLayouts()
+    {
+        var symbol = new ConstantBufferParameter { Name = "Views", Size = 65536 };
+        var block = new FlatBlockView { ArrayLength = 4096, ArrayStride = 16, Symbol = symbol };
+        Assert.Equal(4096, BlockLayoutBuilder.Build(block)!.SerializedRegisterCount);
+        symbol.VectorParameters = [new("Colors", ShaderParamType.Float, 0, int.MaxValue, 4)];
+        Assert.Null(BlockLayoutBuilder.Build(block));
+        symbol.VectorParameters = [];
+        symbol.MatrixParameters = [new("Transforms", ShaderParamType.Float, 16, int.MaxValue, 4, 4)];
+        Assert.Null(BlockLayoutBuilder.Build(block));
+        symbol.MatrixParameters = [];
+        symbol.StructParameters = [new("Props", 16, int.MaxValue, int.MaxValue, [new("Tint", ShaderParamType.Float, 16, 4)], [])];
+        Assert.Null(BlockLayoutBuilder.Build(block));
+        symbol.StructParameters = [new("Props", 65520, 2, 16, [new("Tint", ShaderParamType.Float, 65520, 4)], [])];
+        Assert.Null(BlockLayoutBuilder.Build(block));
+        block.ArrayLength = int.MaxValue;
+        Assert.Null(BlockLayoutBuilder.Build(block));
+        var shape = new MemberShape { Kind = MemberShapeKind.Struct, StructByteSize = int.MaxValue, ArrayLength = 2 };
+        Assert.Equal(1L << 31, shape.StructElementStride);
+        Assert.Equal(1L << 32, new BlockMemberLayout { Shape = shape }.SpanBytes);
     }
 
     [Fact]
@@ -484,6 +696,47 @@ public sealed class StereoBufferTests
     }
 
     [Theory]
+    [InlineData("UnityInstancing_PerDraw0", 8, 40)]
+    [InlineData("UnityInstancing_PerDraw2", 7, 50)]
+    [InlineData("UnityInstancing_PerDraw0", 8, 51)]
+    public void InstancePlusBaseNeedsAnExplicitBoundToShrink(string name, int registers, uint model)
+    {
+        var symbols = Vectors(name, registers * 32);
+        var fields = Enumerable.Range(0, registers)
+            .Select(i => new VectorParameter($"Tint{i}", ShaderParamType.Float, i * 16, 4)).ToArray();
+        symbols.ConstantBufferParameters[0].StructParameters = [new("Props", 0, 2, 16 * registers, fields, [])];
+        foreach (bool bounded in new[] { false, true })
+        {
+            var module = SpirvModule.Parse(FlatVertex(indexed: true, mask: bounded ? 1u : null,
+                stride: (uint)registers, slot: (uint)registers - 1));
+            var ops = module.Instructions;
+            var entry = ops.Single(i => i.OpCode == OpEntryPoint);
+            entry.SetWords([MakeInstructionWord(OpEntryPoint, 8), .. entry.Words[1..], 15]);
+            ops.Insert(ops.IndexOf(entry) + 1, module.CreateInstruction(OpDecorate,
+                [MakeInstructionWord(OpDecorate, 4), 15, Decoration.Location, 0]));
+            ops.Insert(ops.FindIndex(i => i.OpCode == OpFunction), module.CreateInstruction(OpVariable,
+                [MakeInstructionWord(OpVariable, 4), 12, 15, StorageClass.Input]));
+            var index = ops.Single(i => i.OpCode == (bounded ? OpBitwiseAnd : OpIMul));
+            index[3] = 27;
+            ops.InsertRange(ops.IndexOf(index), [
+                module.CreateInstruction(OpLoad, [MakeInstructionWord(OpLoad, 4), 5, 26, 15]),
+                module.CreateInstruction(OpIAdd, [MakeInstructionWord(OpIAdd, 5), 5, 27, 22, 26]),
+            ]);
+            var result = Emit(module.ToBytes(), symbols, model);
+            Assert.Contains($".Tint{registers - 1}", result.SourceCode);
+            if (bounded)
+            {
+                Assert.Contains($"using serialized size {registers * 32} bytes", result.StructuringLog);
+                Assert.DoesNotContain("Unmapped", result.SourceCode);
+            }
+            else
+            {
+                Assert.Matches($@"Unmapped\[{4096 - registers * 2}u?\] : packoffset\(c{registers * 2}\)", result.SourceCode);
+            }
+        }
+    }
+
+    [Theory]
     [InlineData(null)]
     [InlineData(255u)]
     public void FlexibleStructArrayRetainsItsElementTypeLengthAndBackingSpan(uint? mask)
@@ -495,7 +748,7 @@ public sealed class StereoBufferTests
         Assert.Contains("cbuffer Instances : register(b0)", result.SourceCode);
         Assert.Matches(@"type_Props Props\[2u?\] : packoffset\(c0\)", result.SourceCode);
         Assert.Contains(".Tint", result.SourceCode);
-        Assert.Matches(@"Unmapped\[4094u?\] : packoffset\(c2\)", result.SourceCode);
+        Assert.Contains("Unmapped[4094u] : packoffset(c2)", result.SourceCode);
     }
 
     private static SerializedProgramData Vectors(string name, int size, params VectorParameter[] vectors) => new()
@@ -507,7 +760,8 @@ public sealed class StereoBufferTests
     // Vertex position = sum of blocks[b].registers[slot + (InstanceIndex & mask) * stride], optionally splat a lane.
     // Give every buffer a separate type unless explicitly testing a shared wrapper.
     private static byte[] FlatVertex(uint slot = 0, bool indexed = false, uint? mask = null,
-        uint blocks = 1, bool shared = false, uint stride = 1, uint? lane = null)
+        uint blocks = 1, bool shared = false, uint stride = 1, uint? lane = null,
+        uint? secondSlot = null, string? cast = null)
     {
         var words = new List<uint> { SpirvModule.MagicNumber, 0x10000, 0, 100, 0 };
         void Op(ushort code, params uint[] args)
@@ -518,7 +772,8 @@ public sealed class StereoBufferTests
         Op(OpCapability, 1);
         Op(OpMemoryModel, 0, 1);
         Op(OpEntryPoint, 0, 20, 0x6e69616d, 0, 18, 19);
-        Op(OpDecorate, 18, Decoration.BuiltIn, 43); // InstanceIndex
+        if (cast is "float" or "float-add") Op(OpDecorate, 18, Decoration.Location, 0);
+        else Op(OpDecorate, 18, Decoration.BuiltIn, 43); // InstanceIndex
         Op(OpDecorate, 19, Decoration.BuiltIn, 0); // Position
         Op(OpDecorate, 10, Decoration.ArrayStride, 16);
         for (uint b = 0; b < blocks; b++)
@@ -541,9 +796,12 @@ public sealed class StereoBufferTests
         Op(OpConstant, 5, 8, slot);
         Op(OpConstant, 5, 9, mask ?? 0);
         if (stride != 1) Op(OpConstant, 5, 14, stride);
+        if (secondSlot.HasValue) Op(OpConstant, 5, 15, secondSlot.Value);
+        if (cast != null) Op(OpTypeInt, 16, 32, 1);
         Op(OpTypeArray, 10, 4, 7);
         Op(OpTypePointer, 11, StorageClass.Uniform, 4);
-        Op(OpTypePointer, 12, StorageClass.Input, 5);
+        bool rawFloat = cast is "float" or "float-add";
+        Op(OpTypePointer, 12, StorageClass.Input, rawFloat ? 3u : 5u);
         Op(OpTypePointer, 13, StorageClass.Output, 4);
         Op(OpVariable, 12, 18, StorageClass.Input);
         Op(OpVariable, 13, 19, StorageClass.Output);
@@ -558,7 +816,13 @@ public sealed class StereoBufferTests
         }
         Op(OpFunction, 1, 20, 0, 2);
         Op(OpLabel, 21);
-        if (indexed)
+        if (indexed && rawFloat)
+        {
+            Op(OpLoad, 3, 22, 18);
+            if (cast == "float-add") Op(129, 3, 26, 22, 22); // OpFAdd
+            Op(OpBitcast, 5, 28, cast == "float" ? 22u : 26u);
+        }
+        else if (indexed)
         {
             Op(OpLoad, 5, 22, 18);
             if (mask.HasValue) Op(OpBitwiseAnd, 5, 23, 22, 9);
@@ -569,15 +833,26 @@ public sealed class StereoBufferTests
                 index = 25;
             }
             Op(OpIAdd, 5, 24, index, 8);
+            if (cast == "opaque") Op(OpIAdd, 5, 26, 22, 22);
+            if (cast != null) Op(OpBitcast, 16, 28, cast == "opaque" ? 26u : 24u);
         }
         uint sum = 70;
         for (uint b = 0; b < blocks; b++)
         {
-            Op(OpAccessChain, 11, 60 + b, 50 + b, 6, indexed ? 24u : 8u);
+            Op(OpAccessChain, 11, 60 + b, 50 + b, 6, cast != null ? 28u : indexed ? 24u : 8u);
             Op(OpLoad, 4, 70 + b, 60 + b);
             if (b == 0) continue;
             Op(129, 4, 80 + b, sum, 70 + b); // OpFAdd
             sum = 80 + b;
+        }
+        if (secondSlot.HasValue)
+        {
+            Op(OpLoad, 5, 27, 18);
+            Op(OpIAdd, 5, 28, 27, 15);
+            Op(OpAccessChain, 11, 61, 50, 6, 28);
+            Op(OpLoad, 4, 71, 61);
+            Op(129, 4, 81, sum, 71);
+            sum = 81;
         }
         if (lane is uint component)
         {

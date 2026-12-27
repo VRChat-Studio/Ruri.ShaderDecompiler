@@ -44,7 +44,7 @@ internal static class LayoutGapFiller
     public static void FillInteriorGaps(List<BlockMemberLayout> members)
     {
         var fillers = new List<BlockMemberLayout>();
-        int cursor = 0;
+        long cursor = 0;
 
         foreach (BlockMemberLayout member in members)
         {
@@ -66,47 +66,49 @@ internal static class LayoutGapFiller
     /// </summary>
     public static void FillTail(BlockLayout layout, int registerCount)
     {
-        int tailStart = layout.RequiredRegisterCount;
-        if (tailStart >= registerCount)
+        long tailStart = layout.RequiredRegisterCount;
+        if (tailStart < 0 || tailStart >= registerCount || registerCount > 4096)
         {
             return;
         }
 
-        int tailRegisters = registerCount - tailStart;
+        int tailRegisters = (int)(registerCount - tailStart);
 
         layout.Members.Add(new BlockMemberLayout
         {
             Name = PlaceholderName,
-            ByteOffset = tailStart * 16,
+            IsSynthesized = true,
+            ByteOffset = (int)(tailStart * 16L),
             Shape = VectorRun(tailRegisters),
-            RegisterOffset = tailStart,
+            RegisterOffset = (int)tailStart,
             RegisterCount = tailRegisters,
         });
 
         layout.RequiredRegisterCount = registerCount;
     }
 
-    private static IEnumerable<BlockMemberLayout> CreateFillers(int gapStart, int gapEnd)
+    private static IEnumerable<BlockMemberLayout> CreateFillers(long gapStart, long gapEnd)
     {
-        int alignedStart = ((gapStart + 15) / 16) * 16;
-        int alignedEnd = (gapEnd / 16) * 16;
+        long alignedStart = ((gapStart + 15) / 16) * 16;
+        long alignedEnd = (gapEnd / 16) * 16;
 
         // Leading sub-register edge.
-        for (int offset = gapStart; offset < Math.Min(alignedStart, gapEnd); offset += 4)
+        for (long offset = gapStart; offset < Math.Min(alignedStart, gapEnd); offset += 4)
         {
-            yield return ScalarFiller(offset);
+            yield return ScalarFiller((int)offset);
         }
 
         // Register-aligned bulk.
         if (alignedEnd > alignedStart)
         {
-            int registers = (alignedEnd - alignedStart) / 16;
+            int registers = (int)((alignedEnd - alignedStart) / 16L);
             yield return new BlockMemberLayout
             {
                 Name = PlaceholderName,
-                ByteOffset = alignedStart,
+                IsSynthesized = true,
+                ByteOffset = (int)alignedStart,
                 Shape = VectorRun(registers),
-                RegisterOffset = alignedStart / 16,
+                RegisterOffset = (int)(alignedStart / 16L),
                 RegisterCount = registers,
             };
         }
@@ -118,15 +120,16 @@ internal static class LayoutGapFiller
         // [20,28) inside register 1), alignedStart(32) is ABOVE alignedEnd(16) and
         // the leading loop already consumed the whole gap. Resuming at alignedEnd
         // would re-walk those same bytes and emit a second filler at each offset.
-        for (int offset = Math.Max(alignedStart, alignedEnd); offset < gapEnd; offset += 4)
+        for (long offset = Math.Max(alignedStart, alignedEnd); offset < gapEnd; offset += 4)
         {
-            yield return ScalarFiller(offset);
+            yield return ScalarFiller((int)offset);
         }
     }
 
     private static BlockMemberLayout ScalarFiller(int byteOffset) => new()
     {
         Name = PlaceholderName,
+        IsSynthesized = true,
         ByteOffset = byteOffset,
         Shape = new MemberShape
         {
@@ -149,7 +152,7 @@ internal static class LayoutGapFiller
         Rows = 4,
         Columns = 1,
         ArrayLength = registers,
-        DeclaredByteSize = registers * 16,
+        DeclaredByteSize = registers * 16L,
         IsMatrix = false,
     };
 }

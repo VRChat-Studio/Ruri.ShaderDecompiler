@@ -39,7 +39,7 @@ internal sealed class MemberShape
     public int SecondaryArrayLength { get; set; }
 
     /// <summary>Total byte span the member declares, arrays included.</summary>
-    public int DeclaredByteSize { get; set; }
+    public long DeclaredByteSize { get; set; }
 
     /// <summary>Byte offset this shape was derived from. Diagnostic.</summary>
     public int SourceByteOffset { get; set; }
@@ -57,7 +57,7 @@ internal sealed class MemberShape
     /// every array element starts on a 16-byte register boundary whatever its size,
     /// so a four-byte struct still advances a whole register per element.
     /// </summary>
-    public int StructElementStride => ((StructByteSize + 15) / 16) * 16;
+    public long StructElementStride => ((StructByteSize + 15L) / 16L) * 16L;
 
     public string StructName { get; set; } = string.Empty;
 }
@@ -81,8 +81,8 @@ internal sealed class BlockMemberLayout
     /// <summary>Byte offset within the block.</summary>
     public int ByteOffset { get; set; }
 
-    /// <summary>Engine symbol this member came from; null for synthesized fillers.</summary>
-    public NumericShaderParameter Metadata { get; set; } = null!;
+    public bool IsSynthesized { get; set; }
+    public NumericShaderParameter? Metadata { get; set; }
 
     public MemberShape Shape { get; set; } = null!;
 
@@ -109,10 +109,10 @@ internal sealed class BlockMemberLayout
     /// column regardless of row count (cbuffer packing rule), so both need their
     /// own arithmetic.
     /// </summary>
-    public int SpanBytes => Shape.Kind switch
+    public long SpanBytes => Shape.Kind switch
     {
         MemberShapeKind.Struct => Shape.StructElementStride * Math.Max(Shape.ArrayLength, 1),
-        MemberShapeKind.Matrix => Shape.Columns * 16 * Math.Max(Shape.ArrayLength, 1),
+        MemberShapeKind.Matrix => Shape.Columns * 16L * Math.Max(Shape.ArrayLength, 1),
         _ => Shape.DeclaredByteSize,
     };
 }
@@ -125,7 +125,7 @@ internal sealed class BlockLayout
 {
     public List<BlockMemberLayout> Members { get; init; } = new();
 
-    /// <summary>Smaller complete serialized span, pending access validation.</summary>
+    /// <summary>Complete serialized span, pending access validation.</summary>
     public int? SerializedRegisterCount { get; init; }
 
     /// <summary>

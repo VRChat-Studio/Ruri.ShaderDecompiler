@@ -1,61 +1,46 @@
+using Ruri.ShaderTools.Spirv.Analysis;
+
 namespace Ruri.ShaderTools.Spirv.ConstantBuffers;
 
 /// <summary>
-/// Declares every integer constant the access translator can need as an index.
-///
-/// This is not an optimisation. The translator resolves indices BY VALUE through
-/// the constant map and never mints one mid-translation — doing so would mutate
-/// the module while a validation pass is reasoning about it. A missing constant
-/// therefore reads as "this access does not translate", which would sink an
-/// otherwise perfectly rewritable buffer, or (worse, once the layout is trimmed
-/// against translation results) delete a member something needs.
-///
-/// So every index the layout could produce is declared up front. Idempotent —
-/// interning an existing constant returns it.
+/// Declare only the indices that can occur in rewritten chains. Even a large
+/// register array needs a single constant for a single static element read.
 /// </summary>
 internal static class IndexConstants
 {
-    /// <summary>
-    /// Headroom above the largest structural count, covering the component and
-    /// column indices of the widest member shape without enumerating every path
-    /// that can produce one.
-    /// </summary>
-    private const int ComponentHeadroom = 8;
-
-    public static void Declare(StructuringContext context, BlockLayout layout)
+    public static void Declare(StructuringContext context, BlockRewritePlan plan, OperandUseIndex uses)
     {
-        int ceiling = layout.Members.Count + ComponentHeadroom;
-        foreach (BlockMemberLayout member in layout.Members)
+        // Component lowering can fork any register read into up to four lanes.
+        HashSet<uint> values = [0, 1, 2, 3];
+        AddMemberIndices(plan.Layout.Members, values);
+        foreach (var instruction in uses.UsersOf(plan.Block.VariableId))
         {
-            AccumulateCeiling(member, ref ceiling);
+            if (instruction.OpCode is not (SpvOpCode.OpAccessChain or SpvOpCode.OpInBoundsAccessChain)
+                || instruction.WordCount < 5 || instruction[3] != plan.Block.VariableId
+                || !FlatAccessChainParser.TryParse(instruction, context.Constants, context.Definitions, out var path)) continue;
+
+            var location = AccessTranslator.Resolve(plan.Layout, path);
+            if (location is null) continue;
+            values.UnionWith(location.Indices);
+            if (location.MatrixColumn is uint column) values.Add(column);
+            if (location.Dynamic is { } element)
+            {
+                values.Add((uint)element.Multiplier);
+                values.Add((uint)element.Addend);
+                if (element.Mask is uint mask) values.Add(mask);
+            }
         }
 
-        uint[] ids = context.Types.InternUIntConstantRange(ceiling);
-        for (int value = 0; value < ids.Length; value++)
-        {
-            context.Constants.Register(ids[value], (uint)value);
-        }
+        foreach (uint value in values.Order())
+            context.Constants.Register(context.Types.InternUIntConstant(value), value);
     }
 
-    private static void AccumulateCeiling(BlockMemberLayout member, ref int ceiling)
+    private static void AddMemberIndices(List<BlockMemberLayout> members, HashSet<uint> values)
     {
-        MemberShape shape = member.Shape;
-
-        ceiling = Math.Max(ceiling, member.RegisterCount);
-        ceiling = Math.Max(ceiling, shape.Rows);
-        ceiling = Math.Max(ceiling, shape.Columns);
-        ceiling = Math.Max(ceiling, shape.ArrayLength);
-        ceiling = Math.Max(ceiling, shape.SecondaryArrayLength);
-
-        if (shape.StructMembers is null)
+        for (int i = 0; i < members.Count; i++)
         {
-            return;
-        }
-
-        ceiling = Math.Max(ceiling, shape.StructMembers.Count);
-        foreach (BlockMemberLayout child in shape.StructMembers)
-        {
-            AccumulateCeiling(child, ref ceiling);
+            values.Add((uint)i);
+            if (members[i].Shape.StructMembers is { } children) AddMemberIndices(children, values);
         }
     }
 }

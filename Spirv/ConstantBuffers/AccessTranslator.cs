@@ -3,558 +3,183 @@ using Ruri.ShaderTools.Spirv.Analysis;
 namespace Ruri.ShaderTools.Spirv.ConstantBuffers;
 
 /// <summary>
-/// Maps a flat <c>float4[register]</c> access onto the equivalent access into a
-/// structured block: which member, which sub-indices, and — critically — what
-/// SPIR-V type the resulting chain yields.
-///
-/// The four translation paths (static, dynamic-array, struct, dynamic-struct)
-/// live together because they mutually recurse: a struct member's child is
-/// translated by the same static path, and the dynamic path reuses it for the
-/// element it lands on. Splitting them across files would only move the
-/// recursion, not remove it.
-///
-/// Every path returns null rather than throwing. A null means "this access does
-/// not correspond to a named member", which is a legitimate answer the caller
-/// handles by trying the component-read path or by abandoning the buffer.
-///
-/// THE RECURRING BUG THIS CODE EXISTS TO PREVENT: the result type must match the
-/// depth the chain walks. Handing back the member's own type after adding a
-/// component index produces a chain that claims to yield a vec4 while addressing
-/// one float, and spirv-cross dies on it with "Cannot subdivide a scalar value".
-/// Hence the deliberate split between <c>ResolvedTypeId</c>,
-/// <c>ArrayElementTypeId</c>, <c>ColumnVectorTypeId</c> and <c>ScalarTypeId</c>,
-/// and the care taken below about which one each branch returns.
+/// Resolve a flat register and lane to a member path in literal values first.
+/// Layout validation and constant collection run before all type and constant
+/// ids exist. Only Translate binds the path to ids for emission.
 /// </summary>
 internal static class AccessTranslator
 {
+    internal readonly record struct ElementIndex(int Multiplier, int Addend, uint? Mask);
+
+    // Dynamic array indices always follow the top-level member at position 1.
+    // The static suffix may itself contain a struct child and an array index.
+    internal sealed class Location
+    {
+        public List<uint> Indices { get; } = new();
+        public ElementIndex? Dynamic { get; set; }
+        public uint? MatrixColumn { get; set; }
+        public uint TypeId { get; set; }
+        public BlockMemberLayout Member { get; set; } = null!;
+    }
+
     public static AccessTranslation? Translate(BlockLayout layout, FlatAccessPath path, ConstantValueMap constants)
     {
-        int componentIndex = path.ExtraIndices.Count > 0 ? path.ExtraIndices[0] : 0;
-        if (path.ExtraIndices.Count > 1 || componentIndex is < 0 or > 3) return null;
+        Location? location = Resolve(layout, path);
+        if (location is null || location.TypeId == 0) return null;
 
-        // Even a flexible array may not reach outside its backing block.
+        var indices = location.Indices;
+        for (int i = 0; i < indices.Count; i++)
+        {
+            if (!constants.TryGetId(indices[i], out uint id)) return null;
+            indices[i] = id;
+        }
+
+        DerivedIndex? derived = null;
+        if (location.Dynamic is { } element)
+        {
+            uint indexId = path.Slot.DynamicIndexId;
+            if (element.Mask.HasValue || element.Multiplier != 1 || element.Addend != 0)
+            {
+                uint maskId = 0;
+                if (element.Mask is uint mask && !constants.TryGetId(mask, out maskId)
+                    || !constants.TryGetId((uint)element.Multiplier, out uint multiplierId)
+                    || !constants.TryGetId((uint)element.Addend, out uint addendId)) return null;
+                derived = new DerivedIndex(1, indexId, maskId, element.Multiplier, multiplierId, element.Addend, addendId);
+            }
+            indices.Insert(1, indexId);
+        }
+
+        MatrixColumnRead? gather = null;
+        if (location.MatrixColumn is uint column)
+        {
+            if (!constants.TryGetId(column, out uint columnId)) return null;
+            gather = new MatrixColumnRead(location.Member.ScalarTypeId, location.Member.Shape.Rows, columnId);
+        }
+        return new AccessTranslation { Indices = indices, MemberTypeId = location.TypeId, Derived = derived, MatrixColumn = gather };
+    }
+
+    public static Location? Resolve(BlockLayout layout, FlatAccessPath path, bool validateExtent = false)
+    {
         SlotExpression slot = path.Slot;
-        if (slot.ConstantRegisterOffset < 0 || slot.ConstantRegisterOffset >= layout.RequiredRegisterCount
+        int register = slot.ConstantRegisterOffset;
+        int? component = path.ExtraIndices.Count == 0 ? null : path.ExtraIndices[0];
+        if (path.ExtraIndices.Count > 1 || component is < 0 or > 3
+            || register < 0 || register >= layout.RequiredRegisterCount
+            || !slot.IsStatic && slot.DynamicIndexStride <= 0
             || slot.IndexMaximum is uint limit
-                && slot.ConstantRegisterOffset + (long)limit * slot.DynamicIndexStride >= layout.RequiredRegisterCount)
-            return null;
+                && register + (long)limit * slot.DynamicIndexStride >= layout.RequiredRegisterCount) return null;
 
-        if (!slot.IsStatic)
+        for (int i = 0; i < layout.Members.Count; i++)
         {
-            return TranslateDynamic(layout, path, constants, componentIndex);
+            BlockMemberLayout member = layout.Members[i];
+            int local = register - member.RegisterOffset;
+            if (local < 0 || local >= member.RegisterCount) continue;
+
+            ElementIndex? dynamic = null;
+            if (!slot.IsStatic)
+            {
+                if (!TryElementIndex(slot, member, local, validateExtent, out var element)) continue;
+                dynamic = element;
+                local %= ElementStride(member.Shape);
+            }
+
+            var location = new Location { Dynamic = dynamic };
+            location.Indices.Add((uint)i);
+            if (ResolveMember(location, member, local, component, dynamic.HasValue)) return location;
         }
-
-        int absoluteRegister = slot.ConstantRegisterOffset;
-        if (absoluteRegister > int.MaxValue / 16) return null;
-        int absoluteByteOffset = (absoluteRegister * 16) + (componentIndex * 4);
-
-        for (int memberIndex = 0; memberIndex < layout.Members.Count; memberIndex++)
-        {
-            BlockMemberLayout member = layout.Members[memberIndex];
-
-            if (absoluteRegister < member.RegisterOffset || absoluteRegister >= member.RegisterOffset + member.RegisterCount)
-            {
-                continue;
-            }
-
-            if (!CoversByte(member, absoluteByteOffset, path.ExtraIndices))
-            {
-                continue;
-            }
-
-            AccessTranslation? inner = TranslateMember(member, absoluteRegister, componentIndex, path.ExtraIndices, constants);
-            if (inner is null || !constants.TryGetId((uint)memberIndex, out uint memberIndexConstantId))
-            {
-                continue;
-            }
-
-            inner.Indices.Insert(0, memberIndexConstantId);
-            return inner;
-        }
-
         return null;
     }
 
-    // ---- index helpers -----------------------------------------------------
-
-    public static AccessTranslation? Build(ConstantValueMap constants, uint memberTypeId)
-        => new() { Indices = new List<uint>(), MemberTypeId = memberTypeId };
-
-    public static AccessTranslation? Build(ConstantValueMap constants, uint memberTypeId, int index0)
-        => constants.TryGetId((uint)index0, out uint id0)
-            ? new AccessTranslation { Indices = new List<uint>(1) { id0 }, MemberTypeId = memberTypeId }
-            : null;
-
-    public static AccessTranslation? Build(ConstantValueMap constants, uint memberTypeId, int index0, int index1)
-        => constants.TryGetId((uint)index0, out uint id0) && constants.TryGetId((uint)index1, out uint id1)
-            ? new AccessTranslation { Indices = new List<uint>(2) { id0, id1 }, MemberTypeId = memberTypeId }
-            : null;
-
-    // ---- containment -------------------------------------------------------
-
-    // Does `member` own this byte? Arrays, matrices and structs accept any byte
-    // inside their declared span because the compiled chain addresses them by
-    // register without necessarily emitting a component index; a lone
-    // scalar/vector with no trailing index must match its start exactly, or a
-    // neighbour packed into the same register would steal the access.
-    private static bool CoversByte(BlockMemberLayout member, int absoluteByteOffset, List<int> extraIndices)
+    private static int ElementStride(MemberShape shape) => shape.Kind switch
     {
-        int start = member.ByteOffset;
+        MemberShapeKind.Matrix => shape.Columns,
+        MemberShapeKind.Struct => (int)(shape.StructElementStride / 16),
+        _ => 1,
+    };
+
+    private static bool TryElementIndex(SlotExpression slot, BlockMemberLayout member, int local,
+        bool validateExtent, out ElementIndex element)
+    {
+        element = default;
         MemberShape shape = member.Shape;
+        int stride = ElementStride(shape);
+        if (shape.ArrayLength <= 1 || stride <= 0 || slot.DynamicIndexStride % stride != 0) return false;
 
-        if (shape.Kind == MemberShapeKind.Struct)
+        int multiplier = slot.DynamicIndexStride / stride;
+        int addend = local / stride;
+        if (slot.IndexMaximum is uint maximum)
         {
-            int end = start + (shape.StructElementStride * Math.Max(shape.ArrayLength, 1));
-            return absoluteByteOffset >= start && absoluteByteOffset < end;
+            // An existing AND may address a flexible instance array beyond its
+            // minimum declaration. Never use that exception to shorten storage
+            // or to introduce a new masked read when recovering a BFI.
+            bool requireBound = shape.Kind != MemberShapeKind.Struct || slot.IndexMask.HasValue;
+            if ((requireBound || validateExtent) && (long)maximum * multiplier + addend >= shape.ArrayLength)
+                return false;
         }
-
-        int declaredEnd = start + Math.Max(shape.DeclaredByteSize, 4);
-
-        if (shape.Kind == MemberShapeKind.Matrix || shape.ArrayLength > 1)
+        else if (validateExtent && (slot.IsOpaque || member.IsSynthesized || shape.Kind == MemberShapeKind.Struct
+            || multiplier != 1 || addend != 0))
         {
-            return absoluteByteOffset >= start && absoluteByteOffset < declaredEnd;
-        }
-
-        return extraIndices.Count == 0
-            ? absoluteByteOffset == start
-            : absoluteByteOffset >= start && absoluteByteOffset < declaredEnd;
-    }
-
-    // ---- static translation ------------------------------------------------
-
-    private static AccessTranslation? TranslateMember(
-        BlockMemberLayout member,
-        int absoluteRegister,
-        int componentIndex,
-        List<int> extraIndices,
-        ConstantValueMap constants)
-    {
-        MemberShape shape = member.Shape;
-        int localRegister = absoluteRegister - member.RegisterOffset;
-        int memberComponentOffset = (member.ByteOffset % 16) / 4;
-
-        if (shape.Kind == MemberShapeKind.Struct)
-        {
-            return TranslateStructMember(member, absoluteRegister, componentIndex, extraIndices, constants);
-        }
-
-        if (shape.Kind == MemberShapeKind.Matrix)
-        {
-            int arrayLength = Math.Max(shape.ArrayLength, 1);
-            if (localRegister < 0 || shape.Columns <= 0 || localRegister >= shape.Columns * arrayLength)
-            {
-                return null;
-            }
-
-            int arrayIndex = localRegister / shape.Columns;
-            int columnIndex = localRegister % shape.Columns;
-
-            uint elementId = 0;
-            if (arrayLength > 1 && !constants.TryGetId((uint)arrayIndex, out elementId)) return null;
-            return TranslateMatrix(member, columnIndex, extraIndices, elementId, constants);
-        }
-
-        if (member.RegisterCount == 1)
-        {
-            if (shape.Kind == MemberShapeKind.Scalar)
-            {
-                return componentIndex == memberComponentOffset
-                    ? Build(constants, member.ResolvedTypeId)
-                    : null;
-            }
-
-            if (shape.Kind == MemberShapeKind.Vector)
-            {
-                // No component index: address the whole vector. Adding one here
-                // would dive into the vector while keeping the vec4 result type —
-                // an invalid chain spirv-cross rejects outright.
-                if (extraIndices.Count == 0)
-                {
-                    return componentIndex == memberComponentOffset
-                        ? Build(constants, member.ResolvedTypeId)
-                        : null;
-                }
-
-                int relativeComponent = componentIndex - memberComponentOffset;
-                if (relativeComponent < 0 || relativeComponent >= shape.Rows || member.ScalarTypeId == 0)
-                {
-                    return null;
-                }
-
-                return Build(constants, member.ScalarTypeId, relativeComponent);
-            }
-        }
-
-        if (localRegister < 0 || localRegister >= member.RegisterCount)
-        {
-            return null;
-        }
-
-        // Multi-register fall-through: arrays of scalar / vector / matrix. The
-        // result type depends on how deep the chain walks, NOT on the member's
-        // full type — that still carries the array wrapper.
-        if (shape.ArrayLength > 1 && member.ArrayElementTypeId != 0)
-        {
-            if (extraIndices.Count == 0)
-            {
-                return Build(constants, member.ArrayElementTypeId, localRegister);
-            }
-
-            // Per-component read of an element. Only meaningful for vector
-            // elements: a scalar array cannot subdivide further, and a matrix
-            // array would need an extra column index.
-            if (shape.Kind == MemberShapeKind.Vector && member.ScalarTypeId != 0)
-            {
-                int relativeComponent = componentIndex - memberComponentOffset;
-                return relativeComponent < 0 || relativeComponent >= shape.Rows
-                    ? null
-                    : Build(constants, member.ScalarTypeId, localRegister, relativeComponent);
-            }
-
-            return null;
-        }
-
-        return extraIndices.Count > 0
-            ? Build(constants, member.ResolvedTypeId, localRegister, componentIndex)
-            : Build(constants, member.ResolvedTypeId, localRegister);
-    }
-
-    private static AccessTranslation? TranslateStructMember(
-        BlockMemberLayout member,
-        int absoluteRegister,
-        int componentIndex,
-        List<int> extraIndices,
-        ConstantValueMap constants)
-    {
-        MemberShape shape = member.Shape;
-        List<BlockMemberLayout>? children = shape.StructMembers;
-        if (children is null)
-        {
-            return null;
-        }
-
-        int localByteOffset = (absoluteRegister * 16) + (componentIndex * 4) - member.ByteOffset;
-        int arrayLength = Math.Max(shape.ArrayLength, 1);
-        int elementSize = Math.Max(shape.StructElementStride, 16);
-        int elementIndex = localByteOffset / elementSize;
-        int elementLocalByteOffset = localByteOffset % elementSize;
-
-        if (elementIndex < 0 || elementIndex >= arrayLength)
-        {
-            return null;
-        }
-
-        for (int childIndex = 0; childIndex < children.Count; childIndex++)
-        {
-            BlockMemberLayout child = children[childIndex];
-
-            if (elementLocalByteOffset < child.ByteOffset
-                || elementLocalByteOffset >= child.ByteOffset + child.SpanBytes)
-            {
-                continue;
-            }
-
-            if (!CoversByte(child, elementLocalByteOffset, extraIndices))
-            {
-                continue;
-            }
-
-            // Rebase the register onto this struct ELEMENT so the child sees an
-            // offset it can reason about independently of which element we are in.
-            int childRegister = elementLocalByteOffset / 16;
-
-            AccessTranslation? childTranslation = TranslateMember(child, childRegister, componentIndex, extraIndices, constants);
-            if (childTranslation is null || !constants.TryGetId((uint)childIndex, out uint childIndexConstantId))
-            {
-                continue;
-            }
-
-            var indices = new List<uint>(childTranslation.Indices.Count + 2);
-            if (arrayLength > 1)
-            {
-                if (!constants.TryGetId((uint)elementIndex, out uint elementConstantId))
-                {
-                    continue;
-                }
-                indices.Add(elementConstantId);
-            }
-
-            indices.Add(childIndexConstantId);
-            indices.AddRange(childTranslation.Indices);
-
-            childTranslation.Indices = indices;
-            return childTranslation;
-        }
-
-        return null;
-    }
-
-    // ---- dynamic translation -----------------------------------------------
-
-    private static AccessTranslation? TranslateDynamic(
-        BlockLayout layout,
-        FlatAccessPath path,
-        ConstantValueMap constants,
-        int componentIndex)
-    {
-        if (path.Slot.DynamicIndexStride <= 0)
-        {
-            return null;
-        }
-
-        // Sweep 1 — dynamic indexing into an array member.
-        for (int memberIndex = 0; memberIndex < layout.Members.Count; memberIndex++)
-        {
-            BlockMemberLayout member = layout.Members[memberIndex];
-            if (member.Shape.Kind == MemberShapeKind.Struct || Math.Max(member.Shape.ArrayLength, 1) <= 1)
-            {
-                continue;
-            }
-
-            int elementRegisterStride = DynamicElementRegisterStride(member);
-            int localRegisterOffset = path.Slot.ConstantRegisterOffset - member.RegisterOffset;
-            if (localRegisterOffset < 0 || localRegisterOffset >= member.RegisterCount
-                || !TryElementIndex(path.Slot, member.Shape, elementRegisterStride, localRegisterOffset, constants,
-                    out uint elementIndexId, out DerivedIndex? derived, out int elementRegister))
-            {
-                continue;
-            }
-
-            if (!constants.TryGetId((uint)memberIndex, out uint memberIndexConstantId))
-            {
-                continue;
-            }
-
-            AccessTranslation? inner = TranslateDynamicArrayMember(
-                member, elementRegister, componentIndex, path.ExtraIndices, elementIndexId, constants);
-            if (inner is null)
-            {
-                continue;
-            }
-
-            inner.Indices.Insert(0, memberIndexConstantId);
-            inner.Derived = derived;
-            return inner;
-        }
-
-        // Sweep 2 — dynamic indexing into a STRUCT array, i.e.
-        // `Array[instanceId].field`. Separate sweep because a struct element's
-        // stride and child resolution work nothing like an array element's.
-        for (int memberIndex = 0; memberIndex < layout.Members.Count; memberIndex++)
-        {
-            BlockMemberLayout member = layout.Members[memberIndex];
-            MemberShape shape = member.Shape;
-
-            if (shape.Kind != MemberShapeKind.Struct || Math.Max(shape.ArrayLength, 1) <= 1)
-            {
-                continue;
-            }
-
-            int elementRegisterStride = Math.Max(1, shape.StructElementStride / 16);
-            int memberRegisterOffset = path.Slot.ConstantRegisterOffset - member.RegisterOffset;
-
-            if (memberRegisterOffset < 0 || memberRegisterOffset >= member.RegisterCount
-                || !TryElementIndex(path.Slot, shape, elementRegisterStride, memberRegisterOffset, constants,
-                    out uint elementIndexId, out DerivedIndex? derived, out int localRegisterOffset))
-            {
-                continue;
-            }
-
-            List<BlockMemberLayout>? children = shape.StructMembers;
-            if (children is null)
-            {
-                return null;
-            }
-
-            int localByteOffset = (localRegisterOffset * 16) + (componentIndex * 4);
-            for (int childIndex = 0; childIndex < children.Count; childIndex++)
-            {
-                BlockMemberLayout child = children[childIndex];
-                if (localByteOffset < child.ByteOffset || localByteOffset >= child.ByteOffset + child.SpanBytes)
-                {
-                    continue;
-                }
-
-                if (!constants.TryGetId((uint)childIndex, out uint childIndexConstantId))
-                {
-                    continue;
-                }
-
-                AccessTranslation? childTranslation =
-                    TranslateMember(child, localRegisterOffset, componentIndex, path.ExtraIndices, constants);
-                if (childTranslation is null || !constants.TryGetId((uint)memberIndex, out uint memberIndexConstantId))
-                {
-                    continue;
-                }
-
-                var indices = new List<uint>(childTranslation.Indices.Count + 3)
-                {
-                    memberIndexConstantId,
-                    elementIndexId,
-                    childIndexConstantId,
-                };
-                indices.AddRange(childTranslation.Indices);
-                childTranslation.Indices = indices;
-                childTranslation.Derived = derived;
-                return childTranslation;
-            }
-        }
-
-        return null;
-    }
-
-    /// <summary>
-    /// The element a dynamic access reaches in an array whose element spans <paramref name="elementRegisterStride"/>
-    /// registers. The dynamic index steps whole elements when its stride is a multiple of the element's, so the element is
-    /// the dynamic index scaled by that multiple, plus the whole elements the constant part skips; the rest of the constant
-    /// part is the register within the element. Exactly the dynamic index passes through as itself; anything else becomes a
-    /// derived index at position 1 -- right after the member index -- for the rewriting stage to build.
-    /// </summary>
-    private static bool TryElementIndex(
-        SlotExpression slot,
-        MemberShape shape,
-        int elementRegisterStride,
-        int memberRegisterOffset,
-        ConstantValueMap constants,
-        out uint elementIndexId,
-        out DerivedIndex? derived,
-        out int elementRegister)
-    {
-        elementIndexId = 0;
-        derived = null;
-        elementRegister = 0;
-        if (elementRegisterStride <= 0 || slot.DynamicIndexStride % elementRegisterStride != 0)
-        {
+            // Only an exact element index can inherit a finite declared array
+            // bound. Each chain must establish this independently.
             return false;
         }
-
-        int multiplier = slot.DynamicIndexStride / elementRegisterStride;
-        int addend = memberRegisterOffset / elementRegisterStride;
-        elementRegister = memberRegisterOffset % elementRegisterStride;
-        uint maskId = 0;
-        // An existing masked index can address a flexible struct array
-        // beyond its minimum declared length. Preserve that path, but never
-        // introduce such a read when recovering a bitfield expression.
-        if ((shape.Kind != MemberShapeKind.Struct || slot.IndexMask.HasValue)
-            && slot.IndexMaximum is uint maximum && (long)maximum * multiplier + addend >= shape.ArrayLength)
-        {
-            return false;
-        }
-        if (slot.IndexMask is uint mask && !constants.TryGetId(mask, out maskId)) return false;
-
-        if (multiplier == 1 && addend == 0 && maskId == 0)
-        {
-            elementIndexId = slot.DynamicIndexId;
-            return true;
-        }
-
-        if (!constants.TryGetId((uint)multiplier, out uint multiplierConstantId) || !constants.TryGetId((uint)addend, out uint addendConstantId))
-        {
-            return false;
-        }
-
-        derived = new DerivedIndex(1, slot.DynamicIndexId, maskId, multiplier, multiplierConstantId, addend, addendConstantId);
+        element = new ElementIndex(multiplier, addend, slot.IndexMask);
         return true;
     }
 
-    private static int DynamicElementRegisterStride(BlockMemberLayout member)
+    private static bool ResolveMember(Location location, BlockMemberLayout member, int local, int? component, bool indexed)
     {
         MemberShape shape = member.Shape;
+        int stride = ElementStride(shape);
+        if (stride <= 0 || local < 0 || local / stride >= shape.ArrayLength) return false;
+        if (!indexed && shape.ArrayLength > 1) location.Indices.Add((uint)(local / stride));
+        int register = local % stride;
+
+        if (shape.Kind == MemberShapeKind.Struct)
+        {
+            if (shape.StructMembers is not { } children) return false;
+            long offset = register * 16L + component.GetValueOrDefault() * 4L;
+            for (int i = 0; i < children.Count; i++)
+            {
+                BlockMemberLayout child = children[i];
+                if (offset < child.ByteOffset || offset >= child.ByteOffset + child.SpanBytes) continue;
+                location.Indices.Add((uint)i);
+                return ResolveMember(location, child, register - child.RegisterOffset, component, false);
+            }
+            return false;
+        }
+
+        location.Member = member;
         if (shape.Kind == MemberShapeKind.Matrix)
         {
-            return Math.Max(1, shape.Columns);
-        }
-
-        int elementByteSize = shape.ArrayLength > 1
-            ? Math.Max(4, shape.DeclaredByteSize / Math.Max(shape.ArrayLength, 1))
-            : Math.Max(shape.DeclaredByteSize, 4);
-        return Math.Max(1, (elementByteSize + 15) / 16);
-    }
-
-    private static AccessTranslation? TranslateMatrix(BlockMemberLayout member, int column,
-        List<int> components, uint elementId, ConstantValueMap constants)
-    {
-        if (column < 0 || column >= member.Shape.Columns
-            || !constants.TryGetId((uint)column, out uint columnId)) return null;
-
-        List<uint> indices = member.Shape.ArrayLength > 1 ? [elementId] : [];
-        if (components.Count == 0)
-        {
-            return new AccessTranslation
+            // Register c, lane r is HLSL M[r][c]. The transposed SPIR-V
+            // matrix stores it at logical column r, component c.
+            if (component is int row)
             {
-                Indices = indices,
-                MemberTypeId = member.ColumnVectorTypeId,
-                MatrixColumn = new MatrixColumnRead(member.ScalarTypeId, member.Shape.Rows, columnId),
-            };
-        }
-
-        // Register c, lane r is HLSL M[r][c]. The transposed SPIR-V
-        // type stores that same value at logical column r, component c.
-        if (components[0] >= member.Shape.Rows
-            || !constants.TryGetId((uint)components[0], out uint rowId)) return null;
-        indices.Add(rowId);
-        indices.Add(columnId);
-        return new AccessTranslation { Indices = indices, MemberTypeId = member.ScalarTypeId };
-    }
-
-    private static AccessTranslation? TranslateDynamicArrayMember(
-        BlockMemberLayout member,
-        int localRegisterOffset,
-        int componentIndex,
-        List<int> extraIndices,
-        uint dynamicIndexId,
-        ConstantValueMap constants)
-    {
-        MemberShape shape = member.Shape;
-
-        if (shape.Kind == MemberShapeKind.Matrix)
-        {
-            return TranslateMatrix(member, localRegisterOffset, extraIndices, dynamicIndexId, constants);
-        }
-
-        if (localRegisterOffset != 0)
-        {
-            return null;
-        }
-
-        int memberComponentOffset = (member.ByteOffset % 16) / 4;
-
-        // After ONE array index the result is the array's ELEMENT type. Using the
-        // member's resolved type here inherits the array wrapper and produces a
-        // chain spirv-cross cannot lower.
-        if (shape.Kind == MemberShapeKind.Scalar)
-        {
-            uint elementType = member.ArrayElementTypeId != 0 ? member.ArrayElementTypeId : member.ResolvedTypeId;
-            return componentIndex == memberComponentOffset
-                ? new AccessTranslation { Indices = new List<uint>(1) { dynamicIndexId }, MemberTypeId = elementType }
-                : null;
-        }
-
-        if (shape.Kind == MemberShapeKind.Vector)
-        {
-            if (extraIndices.Count == 0)
-            {
-                uint elementType = member.ArrayElementTypeId != 0 ? member.ArrayElementTypeId : member.ResolvedTypeId;
-                return componentIndex == memberComponentOffset
-                    ? new AccessTranslation { Indices = new List<uint>(1) { dynamicIndexId }, MemberTypeId = elementType }
-                    : null;
+                if (row >= shape.Rows) return false;
+                location.Indices.Add((uint)row);
+                location.Indices.Add((uint)register);
+                location.TypeId = member.ScalarTypeId;
             }
-
-            int relativeComponent = componentIndex - memberComponentOffset;
-            if (relativeComponent < 0 || relativeComponent >= shape.Rows
-                || member.ScalarTypeId == 0
-                || !constants.TryGetId((uint)relativeComponent, out uint componentConstantId))
+            else
             {
-                return null;
+                location.MatrixColumn = (uint)register;
+                location.TypeId = member.ColumnVectorTypeId;
             }
-
-            return new AccessTranslation
-            {
-                Indices = new List<uint>(2) { dynamicIndexId, componentConstantId },
-                MemberTypeId = member.ScalarTypeId,
-            };
+            return true;
         }
 
-        return null;
+        int lane = component.GetValueOrDefault() - member.ByteOffset % 16 / 4;
+        if (lane < 0 || lane >= shape.Rows) return false;
+        if (component.HasValue && shape.Kind == MemberShapeKind.Vector)
+        {
+            location.Indices.Add((uint)lane);
+            location.TypeId = member.ScalarTypeId;
+        }
+        else
+        {
+            location.TypeId = shape.ArrayLength > 1 ? member.ArrayElementTypeId : member.ResolvedTypeId;
+        }
+        return true;
     }
 }

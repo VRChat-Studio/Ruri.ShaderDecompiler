@@ -34,7 +34,7 @@ namespace Ruri.ShaderTools.Spirv.ConstantBuffers;
 /// </summary>
 internal static class SlotExpressionDecomposer
 {
-    private readonly record struct Term(uint Id, uint? Maximum = null, uint? Mask = null);
+    private readonly record struct Term(uint Id, uint? Maximum = null, uint? Mask = null, bool IsOpaque = false);
 
     public static bool TryParse(uint operandId, ConstantValueMap constants, ResultIdTable definitions, out SlotExpression expression)
     {
@@ -59,6 +59,7 @@ internal static class SlotExpressionDecomposer
             DynamicIndexId = term.Id,
             IndexMask = term.Mask,
             IndexMaximum = term.Maximum,
+            IsOpaque = term.IsOpaque,
             DynamicIndexStride = stride,
             ConstantRegisterOffset = offset,
         };
@@ -90,6 +91,29 @@ internal static class SlotExpressionDecomposer
         }
 
         ushort opCode = definition.OpCode;
+
+        // Signedness casts preserve the entire affine term, including its SSA id.
+        // For raw float loads the integer cast itself is the index.
+        if (opCode == SpvOpCode.OpBitcast && definition.WordCount >= 3
+            && IsInt32(definitions, definition[1]) && definition.WordCount >= 4
+            && definitions.TryGetDefinition(definition[3], out var operand) && operand.WordCount >= 3)
+        {
+            if (IsInt32(definitions, operand[1])
+                && TryDecompose(definitions, constants, definition[3], out Term castTerm, out dynamicStride, out constantOffset))
+            {
+                term = castTerm;
+                return true;
+            }
+            if (operand.OpCode == SpvOpCode.OpLoad && operand.WordCount >= 4
+                && definitions.TryGetDefinition(operand[1], out var sourceType)
+                && sourceType.OpCode == SpvOpCode.OpTypeFloat && sourceType.WordCount == 3 && sourceType[2] == 32)
+            {
+                term = new Term(valueId);
+                dynamicStride = 1;
+                constantOffset = 0;
+                return true;
+            }
+        }
 
         // BFI(base, value, shift, width) replaces the field, including any
         // nonzero bits of base inside it. Never index by the unmasked value.
@@ -203,11 +227,17 @@ internal static class SlotExpressionDecomposer
 
         term = opCode == SpvOpCode.OpBitwiseAnd && definition.WordCount == 5
             && TryMaskOperands(definition, constants, out _, out uint bound)
-            ? new Term(valueId, bound) : new Term(valueId);
+            ? new Term(valueId, bound)
+            : new Term(valueId, IsOpaque: opCode is not (SpvOpCode.OpLoad or SpvOpCode.OpPhi) || definition.WordCount < 4
+                || !IsInt32(definitions, definition[1]));
         dynamicStride = 1;
         constantOffset = 0;
         return true;
     }
+
+    internal static bool IsInt32(ResultIdTable definitions, uint typeId)
+        => definitions.TryGetDefinition(typeId, out var type) && type.OpCode == SpvOpCode.OpTypeInt
+            && type.WordCount == 4 && type[2] == 32 && type[3] <= 1;
 
     private static bool Disjoint(Term term, int stride, int offset, uint literal)
     {

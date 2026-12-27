@@ -6,12 +6,6 @@ namespace Ruri.ShaderTools.Spirv.ConstantBuffers.Stages;
 /// Turns each matched buffer into a rewrite plan carrying its symbol-derived
 /// member layout.
 ///
-/// The fit check is intentionally strict. A stride other than 16 means the
-/// SPIR-V buffer was never compiled as a constant buffer at all, and a layout
-/// whose members all sit past the flat array would produce out-of-bounds reads
-/// in the rewritten module. Either way the buffer is dropped rather than
-/// rewritten into something plausible-looking.
-///
 /// Keep all declared members, including those unused by this permutation.
 /// Only the synthetic tail can shrink, after checking the serialized span
 /// against every read.
@@ -22,6 +16,7 @@ internal static class BlockLayoutStage
     {
         OperandUseIndex? uses = null;
         LiveUseCounter? live = null;
+        GuardedIndexBounds? bounds = null;
         foreach (FlatBlockView block in context.Blocks)
         {
             BlockLayout? layout = BlockLayoutBuilder.Build(block);
@@ -36,11 +31,12 @@ internal static class BlockLayoutStage
             // that all those registers are part of the original buffer.
             int registers = block.ArrayLength;
             if (layout.SerializedRegisterCount is int candidate
-                // GetConstantBufferByName merges same-named records using the
-                // largest size. Conflicting records cannot establish an extent.
+                // Merging sets IsPartialCB if ANY record is partial. An agreeing
+                // complete record can still establish the serialized extent.
+                && context.Symbols.ConstantBufferParameters.Any(cb => cb.Name == block.Symbol.Name && !cb.IsPartialCB)
                 && !context.Symbols.ConstantBufferParameters.Any(cb => cb.Name == block.Symbol.Name && cb.Size != block.Symbol.Size)
                 && !context.Blocks.Any(other => other.VariableId == block.VariableId && other.Symbol.Name != block.Symbol.Name)
-                && CoversReads(context, block, layout, candidate,
+                && CoversReads(context, block, layout, candidate, ref bounds,
                     uses ??= OperandUseIndex.Build(context.Module), live ??= LiveUseCounter.Build(context.Module)))
             {
                 registers = candidate;
@@ -64,68 +60,38 @@ internal static class BlockLayoutStage
     }
 
     private static bool CoversReads(StructuringContext context, FlatBlockView block, BlockLayout layout,
-        int registers, OperandUseIndex uses, LiveUseCounter live)
+        int registers, ref GuardedIndexBounds? bounds, OperandUseIndex uses, LiveUseCounter live)
     {
         int chains = 0;
-        HashSet<(uint Index, int Length)>? matrixIndices = null;
-        HashSet<(uint Index, int Length)>? vectorIndices = null;
+        // Resolve against the proposed tail as well. Static and bounded reads
+        // can legitimately land in it. Keep the original layout for fallback.
+        var candidate = new BlockLayout
+        {
+            Members = [.. layout.Members],
+            RequiredRegisterCount = layout.RequiredRegisterCount,
+        };
+        LayoutGapFiller.FillTail(candidate, registers);
         foreach (var instruction in uses.UsersOf(block.VariableId))
         {
             if (instruction.OpCode is not (SpvOpCode.OpAccessChain or SpvOpCode.OpInBoundsAccessChain)
                 || instruction.WordCount < 6 || instruction[3] != block.VariableId) continue;
             chains++;
-            if (!FlatAccessChainParser.TryParse(instruction, context.Constants, context.Definitions, out var path))
-                return false;
-
-            SlotExpression slot = path.Slot;
-            int offset = slot.ConstantRegisterOffset;
-            if (offset < 0 || offset >= registers) return false;
-            if (slot.IsStatic) continue;
-            if (slot.IndexMaximum is uint maximum)
-            {
-                if (offset + (long)maximum * slot.DynamicIndexStride >= registers) return false;
-                continue;
-            }
-
-            // An external index may select a matrix and a companion vector
-            // (e.g. a per-view transform and scale). Only transfer the matrix
-            // array bound to the identical SSA index and exact array length.
-            // A synthesized gap or flexible instance array supplies no bound.
-            var member = layout.Members.FirstOrDefault(m => m.Metadata != null
-                && m.Shape.Kind is MemberShapeKind.Matrix or MemberShapeKind.Vector
-                && m.Shape.ArrayLength > 1 && m.Shape.Columns == slot.DynamicIndexStride
-                && offset >= m.RegisterOffset && offset - m.RegisterOffset < m.Shape.Columns);
-            if (member is null) return false;
-            var access = (slot.DynamicIndexId, member.Shape.ArrayLength);
-            if (member.Shape.Kind == MemberShapeKind.Matrix)
-                (matrixIndices ??= []).Add(access);
-            else
-                (vectorIndices ??= []).Add(access);
+            if (!FlatAccessChainParser.TryParse(instruction, context.Constants, context.Definitions, out var path)) return false;
+            var slot = path.Slot;
+            if (!slot.IsStatic && !slot.IndexMaximum.HasValue
+                && context.Definitions.DefinitionOf(slot.DynamicIndexId)?.OpCode is SpvOpCode.OpPhi or SpvOpCode.OpSelect
+                && (bounds ??= new GuardedIndexBounds(context)).Maximum(instruction[2], slot.DynamicIndexId) is uint maximum)
+                path.Slot = slot with { IndexMaximum = maximum };
+            if (AccessTranslator.Resolve(candidate, path, validateExtent: true) is null) return false;
         }
-        return chains > 0 && chains == live.ConsumerCount(block.VariableId)
-            && (vectorIndices is null || matrixIndices is not null && vectorIndices.IsSubsetOf(matrixIndices));
+        return chains > 0 && chains == live.ConsumerCount(block.VariableId);
     }
 
     private static bool FitsFlatBuffer(FlatBlockView block, BlockLayout layout)
     {
-        if (block.ArrayStride != 16)
-        {
-            return false;
-        }
-
-        if (layout.Members.Count == 0)
-        {
-            return false;
-        }
-
-        foreach (BlockMemberLayout member in layout.Members)
-        {
-            if (member.RegisterOffset < block.ArrayLength)
-            {
-                return true;
-            }
-        }
-
-        return false;
+        long flatBytes = block.ArrayLength * 16L;
+        return block.ArrayStride == 16 && layout.Members.Count > 0
+            && layout.Members.All(member => member.IsSynthesized
+                || member.ByteOffset >= 0 && (long)member.ByteOffset + member.SpanBytes <= flatBytes);
     }
 }
