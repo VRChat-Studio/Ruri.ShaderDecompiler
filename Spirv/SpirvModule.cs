@@ -38,12 +38,9 @@ namespace Ruri.ShaderTools.Spirv;
 //
 // Byte-exactness contract: `ToBytes` writes the header followed by every
 // instruction in table order, recomputing word 0 from (OpCode, word count) —
-// including OpNop placeholders, which are emitted, not elided. Section anchors
-// (`FindTypeSectionEndIndex` / `FindFirstTypeInstructionIndex` /
-// `FindDebugInsertionIndex`) reproduce the original scan semantics exactly,
-// because insertion ORDER at those anchors is load-bearing for the emitted
-// byte layout (repeated inserts at the decoration anchor land in reverse call
-// order; at the debug anchor they append in call order).
+// including OpNop placeholders. Insertion order affects the emitted bytes:
+// decoration batches prepend in reverse call order and debug names append in
+// call order, after the module preamble and any source records.
 // ============================================================================
 public sealed class SpirvModule
 {
@@ -199,23 +196,26 @@ public sealed class SpirvModule
 
     // ---- id allocation -----------------------------------------------------
 
-    // Matches the original `Math.Max(Header[3], FindMaxResultId() + 1)` exactly,
-    // but the max-result-id side is maintained incrementally instead of being
-    // recomputed by a full module walk on every single allocation.
+    // Reserve space for the new exclusive bound before changing either counter.
     public uint AllocateId()
     {
-        uint nextId = Math.Max(Header[IdBoundWord], _maxResultId + 1);
+        uint bound = (uint)IdBound;
+        if (bound == MaxIdBound || _maxResultId >= MaxIdBound - 1)
+            throw new InvalidOperationException("SPIR-V ID bound exhausted.");
+        uint nextId = Math.Max(bound, _maxResultId + 1);
         Header[IdBoundWord] = nextId + 1;
-        if (nextId > _maxResultId)
-        {
-            _maxResultId = nextId;
-        }
+        _maxResultId = nextId;
         return nextId;
     }
 
     /// <summary>Exclusive upper bound on result ids — the sizing input for every
     /// id-indexed analysis table.</summary>
-    public int IdBound => (int)Math.Max(Header[IdBoundWord], 1u);
+    public int IdBound => Header[IdBoundWord] is > 0 and <= MaxIdBound
+        ? (int)Header[IdBoundWord]
+        : throw new ArgumentException("Invalid SPIR-V ID bound.");
+
+    // SPIRV-Tools default universal limit. Check before sizing ID-indexed tables.
+    internal const uint MaxIdBound = 0x3fffff;
 
     internal void ObserveResultId(SpirvInstruction instruction)
     {
@@ -295,10 +295,7 @@ public sealed class SpirvModule
     // ---- section anchors ---------------------------------------------------
     //
     // SPIR-V's logical layout gives three insertion regions the transforms use.
-    // Their scan semantics are reproduced verbatim from the original module
-    // implementation because repeated inserts are stateful: each insert shifts
-    // the anchor for the next one, and the resulting order is baked into the
-    // emitted bytes.
+    // Recompute each anchor after edits so later inserts see the new layout.
     //
     //   [header][caps/ext/memory/entry/exec/source][DEBUG NAMES][DECORATIONS][TYPES…][functions]
     //                                                ^append       ^prepend     ^append
@@ -334,27 +331,19 @@ public sealed class SpirvModule
         return lastTypeIndex >= 0 ? lastTypeIndex + 1 : instructions.Count;
     }
 
-    // One past the last OpName / OpMemberName / OpExtInstImport in the LEADING
-    // debug block — the scan stops at the first decoration or type instruction.
+    // Names follow every execution mode and source/string record, even when
+    // replacing the last old name. OpModuleProcessed starts the next section.
     public int FindDebugInsertionIndex()
     {
-        List<SpirvInstruction> instructions = Instructions;
-        int insertIndex = 0;
-        for (int i = 0; i < instructions.Count; i++)
-        {
-            ushort op = instructions[i].OpCode;
-            if (op == SpvOpCode.OpName || op == SpvOpCode.OpMemberName || op == SpvOpCode.OpExtInstImport)
-            {
-                insertIndex = i + 1;
-                continue;
-            }
-
-            if (op == SpvOpCode.OpDecorate || op == SpvOpCode.OpMemberDecorate || op >= SpvOpCode.OpTypeVoid)
-            {
-                break;
-            }
-        }
-        return insertIndex;
+        int index = 0;
+        while (index < Instructions.Count && Instructions[index].OpCode is
+            SpvOpCode.OpCapability or SpvOpCode.OpExtension or SpvOpCode.OpExtInstImport or
+            SpvOpCode.OpMemoryModel or SpvOpCode.OpEntryPoint or SpvOpCode.OpExecutionMode or
+            SpvOpCode.OpExecutionModeId or SpvOpCode.OpSourceContinued or SpvOpCode.OpSource or
+            SpvOpCode.OpSourceExtension or SpvOpCode.OpString or SpvOpCode.OpName or
+            SpvOpCode.OpMemberName or SpvOpCode.OpNop)
+            index++;
+        return index;
     }
 
     /// <summary>Append <paramref name="instruction"/> at the end of the type

@@ -35,10 +35,11 @@ internal static class LegacyDx11GeometryStreamLowering
         }
         if (!reader.AtEnd)
             throw new ArgumentException("Malformed SPIR-V instruction length.");
-        if (!geometry)
+        // A binder can still select a non-geometry entry. Never rewrite shared
+        // functions here. SM50 GeometryPositionInput enforces single-entry
+        // emission once the actual HLSL geometry entry has been selected.
+        if (!geometry || entries != 1)
             return bytes;
-        if (entries != 1)
-            throw new ArgumentException("Single-entry geometry module required for stream lowering.");
         var integerTypes = new HashSet<uint>();
         var constants = new Dictionary<uint, (uint Type, uint Value)>();
         reader = new SpirvModule.InstructionReader(words);
