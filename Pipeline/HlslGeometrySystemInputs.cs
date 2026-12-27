@@ -31,9 +31,10 @@ internal static class HlslGeometrySystemInputs
         public string Value => Primitive && HlslType == "int" ? $"asint({ParameterName})" : ParameterName;
     }
 
-    internal sealed record Plan(IReadOnlyList<Input> Inputs, uint? Invocations);
+    internal sealed record Plan(IReadOnlyList<Input> Inputs, uint? Invocations,
+        GeometryVertexInput? MissingVertices = null);
 
-    public static (byte[] Spirv, Plan? Plan) Lower(byte[] bytes)
+    public static (byte[] Spirv, Plan? Plan) Lower(byte[] bytes, byte[]? beforeStructuring = null)
     {
         var words = MemoryMarshal.Cast<byte, uint>(bytes.AsSpan());
         if (words.Length < SpirvModule.HeaderWordCount || bytes.Length % sizeof(uint) != 0 || words[0] != SpirvModule.MagicNumber)
@@ -73,7 +74,9 @@ internal static class HlslGeometrySystemInputs
         decorations.RemoveAll(d => d[3] == (uint)BuiltIn.PrimitiveId
             && definitions.GetValueOrDefault(d[1]) is { OpCode: OpVariable, WordCount: >= 4 } v
             && v[3] == StorageClass.Output);
-        if (decorations.Count == 0) return (bytes, null);
+        if (decorations.Count == 0 && (entries.Count != 1 || definitions.Values.Any(i =>
+            i.OpCode == OpVariable && i.WordCount >= 4 && i[3] == StorageClass.Input)))
+            return (bytes, null);
         if (entries.Count != 1)
             throw new InvalidOperationException("Single-entry geometry module required for system input lowering.");
 
@@ -160,16 +163,19 @@ internal static class HlslGeometrySystemInputs
             }
         }
 
-        // Per-vertex geometry inputs are arrays (including arrays of blocks).
-        // Scalar system values such as PrimitiveId cannot supply the vertex array.
-        bool IsVertexInput(uint id) =>
-            !inputs.ContainsKey(id) && definitions.TryGetValue(id, out var input)
-            && input.OpCode == OpVariable && input.WordCount == 4 && input[3] == StorageClass.Input
-            && definitions.TryGetValue(input[1], out var type) && type.OpCode == OpTypePointer
-            && type.WordCount == 4 && type[2] == StorageClass.Input
-            && definitions.TryGetValue(type[3], out var array) && array.OpCode == OpTypeArray && array.WordCount == 4;
-        if (!interfaceIds.Any(IsVertexInput))
-            throw new InvalidOperationException("Geometry InvocationId requires another vertex input for SPIRV_Cross_Input.");
+        // Alias merging can leave retired uniform IDs in the 1.4+ interface.
+        // Only discard missing IDs proven to be uniforms before structuring.
+        if (interfaceIds.Any(id => !definitions.ContainsKey(id)))
+        {
+            if (beforeStructuring == null || module.Header[1] < 0x10400)
+                throw new InvalidOperationException("Undefined geometry interface ID.");
+            var uniforms = SpirvModule.Parse(beforeStructuring).Instructions
+                .Where(i => i.OpCode == OpVariable && i.WordCount >= 4 && i[3] == StorageClass.Uniform)
+                .Select(i => i[2]).ToHashSet();
+            interfaceIds = interfaceIds.Where(id => definitions.ContainsKey(id) || !uniforms.Contains(id)).ToArray();
+        }
+        var missing = GeometryVertexInput.Analyze(module, entryId, interfaceIds, definitions, inputs.Keys);
+        OrderBufferArrays(module, definitions);
 
         // Share a pointer declaration for equal scalar types, before the first use.
         var privatePointers = new Dictionary<uint, uint>();
@@ -189,10 +195,12 @@ internal static class HlslGeometrySystemInputs
 
         // SPIR-V 1.4+ requires referenced Private variables in OpEntryPoint's interface;
         // earlier versions restrict OpEntryPoint's interface to Input/Output only.
-        if (module.Header[1] < 0x00010400u)
+        if (module.Header[1] < 0x10400)
+            interfaceIds = interfaceIds.Where(id => !inputs.ContainsKey(id)).ToArray();
+        if (entry.WordCount != interfaceStart + interfaceIds.Length)
         {
             uint[] newEntryWords = entry.Words[..interfaceStart].ToArray()
-                .Concat(interfaceIds.Where(id => !inputs.ContainsKey(id)))
+                .Concat(interfaceIds)
                 .ToArray();
             newEntryWords[0] = MakeInstructionWord(OpEntryPoint, checked((ushort)newEntryWords.Length));
             entry.SetWords(newEntryWords);
@@ -210,7 +218,38 @@ internal static class HlslGeometrySystemInputs
 
         var names = inputs.Values.Select(i => new NamePatch(i.Id, i.SentinelName)).ToArray();
         byte[] rewritten = DebugNameInjector.Inject(module.ToBytes(), names, []);
-        return (rewritten, new Plan(inputs.Values.ToArray(), invocations));
+        return (rewritten, new Plan(inputs.Values.ToArray(), invocations, missing));
+    }
+
+    // Scalar-layout vectorization can retarget an early buffer struct to
+    // a later float4 array. Move just that dependency chain before its use.
+    private static void OrderBufferArrays(SpirvModule module, Dictionary<uint, SpirvInstruction> definitions)
+    {
+        foreach (var block in module.Instructions.Where(i => i.OpCode == OpTypeStruct).ToArray())
+        {
+            foreach (uint member in block.Words[2..])
+                if (definitions.GetValueOrDefault(member)?.OpCode == OpTypeArray)
+                    MoveBefore(member, block);
+        }
+
+        void MoveBefore(uint id, SpirvInstruction block)
+        {
+            var type = definitions[id];
+            if (type.Offset < block.Offset || module.Instructions.IndexOf(type) < module.Instructions.IndexOf(block)) return;
+            module.Instructions.Remove(type);
+            switch (type.OpCode)
+            {
+                case OpTypeArray:
+                    MoveBefore(type[2], block);
+                    MoveBefore(type[3], block);
+                    break;
+                case OpTypeVector: MoveBefore(type[2], block); break;
+                case OpConstant: MoveBefore(type[1], block); break;
+                case OpTypeFloat or OpTypeInt: break;
+                default: throw new InvalidOperationException("Unsupported forward buffer type dependency.");
+            }
+            module.Instructions.Insert(module.Instructions.IndexOf(block), type);
+        }
     }
 
     // Only the pointer itself matters here. An unclassified operand matching
@@ -359,9 +398,14 @@ internal static class HlslGeometrySystemInputs
         return new string(mask);
     }
 
-    public static string Restore(string source, Plan plan)
+    public static string Restore(string source, Plan plan, byte[]? dxbc = null)
     {
         string mask = Mask(source);
+        if (plan.MissingVertices is { } missing)
+        {
+            source = missing.Restore(source, mask, dxbc);
+            mask = Mask(source);
+        }
         var entries = Regex.Matches(mask, @"\bvoid\s+main\s*\((?<params>[^(){};]*)\)\s*\{");
         if (entries.Count != 1 || !AtTopLevel(mask, entries[0].Index))
             throw new InvalidOperationException("Expected a single geometry void main entry point.");
@@ -435,7 +479,7 @@ internal static class HlslGeometrySystemInputs
             : updated;
     }
 
-    private static bool AtTopLevel(string mask, int index)
+    internal static bool AtTopLevel(string mask, int index)
     {
         var closing = new Stack<char>();
         for (int i = 0; i < mask.Length; i++)

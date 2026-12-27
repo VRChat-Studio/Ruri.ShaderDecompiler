@@ -162,6 +162,22 @@ public sealed partial class ShaderLabVariantTests
         Assert.Equal(source, gs.SourceCode);
     }
 
+    [Theory]
+    [InlineData("float4", false, true)]
+    [InlineData("uint", false, false)]
+    [InlineData("float4", true, false)]
+    public void RecoveredVertexFieldStillRequiresProducerAndSupportedTopology(string type, bool instanced, bool accepted)
+    {
+        var pass = EmissionPass("entry_stream.Append(o);");
+        var gs = pass.ProgGeometry!.SubPrograms.Single();
+        string source = (instanced ? "[instance(32)]\n" : "") +
+            gs.SourceCode!.Replace("float4 v :", type + " _ruri_geometry_unused :");
+        gs.SourceCode = source;
+        var result = LegacyDx11GeometryInterfaceLinker.Link(pass, allowPadding: false);
+        Assert.Equal(accepted, result.Success);
+        Assert.Equal(source, gs.SourceCode);
+    }
+
     private static void AssertEmissionRejected(UnitySerializedPass pass)
     {
         var rows = pass.EnumerateProgramSlots().SelectMany(slot => slot.Program.SubPrograms).ToArray();

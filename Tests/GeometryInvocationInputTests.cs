@@ -409,17 +409,94 @@ public sealed class GeometryInvocationInputTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void MissingVertexInputFailsAtEmissionWithoutChangingSnapshot(bool primitiveId)
+    public void MissingVertexInputRecoversPrimitiveWithoutChangingSnapshot(bool primitiveId)
     {
         var input = BuildGeometrySpirv(0x10300, 1, 2, vertexInput: false, primitiveId: primitiveId);
         var original = input.ToArray();
         using var decompiler = new ShaderDecompiler();
         var result = decompiler.Decompile(input, new DecompileOptions { KeepIntermediates = true });
-        Assert.False(result.Success);
-        Assert.Null(result.SourceCode);
-        Assert.Equal(DecompileStage.SourceEmission, result.FailedStage);
-        Assert.Contains("vertex input", result.ErrorMessage);
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.Contains("float4 _ruri_geometry_unused : TEXCOORD0;", result.SourceCode);
+        Assert.Contains("triangle SPIRV_Cross_Input stage_input[3]", result.SourceCode);
         Assert.Equal(original, result.FinalSpirv);
+        Assert.Equal(original, input);
+        AssertTemporaryLayout(input);
+    }
+
+    [Theory]
+    [InlineData(ExecutionMode.InputPoints, "point", 1)]
+    [InlineData(ExecutionMode.InputLines, "line", 2)]
+    [InlineData(ExecutionMode.Triangles, "triangle", 3)]
+    [InlineData(ExecutionMode.InputLinesAdjacency, "lineadj", 4)]
+    [InlineData(ExecutionMode.InputTrianglesAdjacency, "triangleadj", 6)]
+    public void StrippedVertexInputPreservesTopology(ExecutionMode mode, string primitive, int count)
+    {
+        var module = SpirvModule.Parse(BuildGeometrySpirv(0x10400, 0, null, false, vertexInput: false, primitiveId: true));
+        module.Instructions.Single(i => i.OpCode == OpExecutionMode && i[2] == (uint)ExecutionMode.Triangles)[2] = (uint)mode;
+        using var decompiler = new ShaderDecompiler();
+        var result = decompiler.Decompile(module.ToBytes());
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.Contains($"{primitive} SPIRV_Cross_Input stage_input[{count}]", result.SourceCode);
+        Assert.Contains("float4 _ruri_geometry_unused : TEXCOORD0;", result.SourceCode);
+        Assert.DoesNotContain("SV_GSInstanceID", result.SourceCode);
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("duplicate")]
+    [InlineData("conflict")]
+    [InlineData("unknown")]
+    public void InvalidStrippedInputProofIsRejected(string problem)
+    {
+        var module = SpirvModule.Parse(BuildGeometrySpirv(0x10400, 0, 2, vertexInput: false));
+        if (problem == "missing")
+            module.Instructions.RemoveAll(i => i.OpCode == OpExecutionMode && i[2] == (uint)ExecutionMode.Triangles);
+        else if (problem == "unknown")
+            InsertBefore(module, OpFunction, OpVariable, 11, 27, StorageClass.Input);
+        else
+            InsertBefore(module, OpDecorate, OpExecutionMode, 4,
+                (uint)(problem == "duplicate" ? ExecutionMode.Triangles : ExecutionMode.InputLines));
+        Assert.Throws<InvalidOperationException>(() => HlslGeometrySystemInputs.Lower(module.ToBytes()));
+    }
+
+    [Fact]
+    public void StrippedDxbcRequiresUnusedSignatureAndRestoresItsType()
+    {
+        var plan = Invocation with { MissingVertices = new("triangle", 3) };
+        string source = Source.Replace("float4 v : TEXCOORD0;", "");
+        byte[] dxbc = InstancedGeometryDxbc.ToArray();
+        Assert.Throws<InvalidOperationException>(() => HlslGeometrySystemInputs.Restore(source, plan, dxbc));
+        int record = dxbc.AsSpan().IndexOf("ISGN"u8) + 16;
+        dxbc[record + 21] = 0;
+        Assert.Contains("float4 _ruri_geometry_unused : TEXCOORD0;", HlslGeometrySystemInputs.Restore(source, plan, dxbc));
+        dxbc[record + 12] = 1;
+        dxbc[record + 20] = 6;
+        Assert.Contains("uint2 _ruri_geometry_unused : TEXCOORD1;", HlslGeometrySystemInputs.Restore(source, plan, dxbc));
+        Assert.Throws<InvalidOperationException>(() => HlslGeometrySystemInputs.Restore(Source, plan, dxbc));
+    }
+
+    [Fact]
+    public void MissingInputPlanCannotHideVertexReadsOrMalformedDeclarations()
+    {
+        var plan = Invocation with { MissingVertices = new("triangle", 3) };
+        string source = Source.Replace("struct SPIRV_Cross_Input { float4 v : TEXCOORD0; };", "");
+        Assert.Throws<InvalidOperationException>(() => HlslGeometrySystemInputs.Restore(
+            source.Replace(" stream)", " stream) { float4 p = stage_input[0].v; } void other()"), plan));
+        Assert.Throws<InvalidOperationException>(() => HlslGeometrySystemInputs.Restore(
+            "struct SPIRV_Cross_Input;\n" + source, plan));
+    }
+
+    [Fact]
+    public void ForwardBufferArrayMovesOnlyInEmissionCopy()
+    {
+        var module = SpirvModule.Parse(BuildGeometrySpirv(0x10400, 0, 2));
+        InsertBefore(module, OpTypeFloat, OpTypeStruct, 27, 10);
+        var bytes = module.ToBytes();
+        var original = bytes.ToArray();
+        var (lowered, _) = HlslGeometrySystemInputs.Lower(bytes);
+        Assert.Equal(original, bytes);
+        var ops = SpirvModule.Parse(lowered).Instructions;
+        Assert.True(ops.FindIndex(i => i.OpCode == OpTypeArray) < ops.FindIndex(i => i.OpCode == OpTypeStruct));
     }
 
     [Fact]
