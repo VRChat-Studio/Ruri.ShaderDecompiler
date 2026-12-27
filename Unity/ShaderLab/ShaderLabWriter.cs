@@ -256,6 +256,12 @@ public static class ShaderLabWriter
         VariantFileSet variants,
         ShaderLabPassOptions? passOptions)
     {
+        if (pass.Type == (int)UnitySerializedPassType.GrabPass)
+        {
+            WriteGrabPass(writer, pass);
+            return;
+        }
+
         if (!string.IsNullOrWhiteSpace(pass.UseName))
         {
             writer.Line($"UsePass \"{pass.UseName}\"");
@@ -297,6 +303,30 @@ public static class ShaderLabWriter
                 ShaderLabDeclarations.EnginePassKeyword(subShaderTags.Concat(stateTags).Concat(passTags)), passOptions);
         }
 
+        writer.Unindent();
+        writer.Line("}");
+    }
+
+    private static void WriteGrabPass(IndentedWriter writer, UnitySerializedPass pass)
+    {
+        static string Escape(string value) => value.Replace("\\", "\\\\").Replace("\"", "\\\"")
+            .Replace("\r", "\\r").Replace("\n", "\\n").Replace("\t", "\\t");
+
+        writer.Line("GrabPass {");
+        writer.Indent();
+        if (!string.IsNullOrWhiteSpace(pass.TextureName))
+            writer.Line($"\"{Escape(pass.TextureName)}\"");
+        if (!string.IsNullOrWhiteSpace(pass.State.Name))
+            writer.Line($"Name \"{Escape(pass.State.Name)}\"");
+
+        // ShaderLab keys ignore case. Last wins within each map, with pass tags overriding state.
+        var tags = new Dictionary<string, UnityTagMapEntry>(StringComparer.OrdinalIgnoreCase);
+        foreach (var tag in pass.State.Tags.Tags.Concat(pass.Tags.Tags))
+            tags[tag.First] = tag;
+        ShaderLabDeclarations.WriteTags(writer, tags.Values.Select(tag => new UnityTagMapEntry
+        {
+            First = Escape(tag.First), Second = Escape(tag.Second),
+        }).ToList());
         writer.Unindent();
         writer.Line("}");
     }

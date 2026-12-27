@@ -113,6 +113,13 @@ public sealed class UnitySerializedSubShader
     public int LOD { get; set; }
 }
 
+public enum UnitySerializedPassType
+{
+    Pass = 0,
+    UsePass = 1,
+    GrabPass = 2,
+}
+
 public sealed class UnitySerializedPass
 {
     public List<UnitySerializedNameIndex> NameIndices { get; set; } = new();

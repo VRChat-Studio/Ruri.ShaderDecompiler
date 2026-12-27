@@ -58,12 +58,12 @@ internal sealed class KeywordScopes
 
     private static ShaderLabKeywordScopeDecision? ValidateIndices(UnitySerializedShader shader, int count)
     {
-        // Match the rows consumed by VariantChainWriter. UsePass has no declarations here.
+        // Match the rows consumed by VariantChainWriter. UsePass and GrabPass have no declarations here.
         var seen = new HashSet<ushort>();
         foreach (var subShader in shader.SubShaders)
         foreach (var pass in subShader.Passes)
         {
-            if (!string.IsNullOrWhiteSpace(pass.UseName)) continue;
+            if (pass.Type == (int)UnitySerializedPassType.GrabPass || !string.IsNullOrWhiteSpace(pass.UseName)) continue;
             foreach (var (_, slot) in pass.EnumerateProgramSlots())
             foreach (var row in slot.SubPrograms)
             {
