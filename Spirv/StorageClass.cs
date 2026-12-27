@@ -16,6 +16,7 @@ public static class StorageClass
     public const uint Input = 1;
     public const uint Uniform = 2;
     public const uint Output = 3;
+    public const uint Private = 6;
     public const uint Function = 7;
 
     /// <summary>SPIR-V 1.3+ dedicated SSBO storage class.</summary>

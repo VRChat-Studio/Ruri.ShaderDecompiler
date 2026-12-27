@@ -363,13 +363,23 @@ internal sealed class DecompilePipeline
     {
         spirv = HlslStructTypeNaming.Disambiguate(spirv, plan.FlattenedBlocks);
         string? source;
-        if (plan.ShaderModel == 50 && plan.Language == EmitLanguage.Hlsl)
+        if (plan.Language == EmitLanguage.Hlsl)
         {
-            (byte[] emitSpirv, uint? positionInputLocation) = LegacyDx11GeometryPositionInput.Lower(spirv);
+            byte[] emitSpirv = spirv;
+            uint? positionInputLocation = null;
+            if (plan.ShaderModel == 50)
+            {
+                (emitSpirv, positionInputLocation) = LegacyDx11GeometryPositionInput.Lower(emitSpirv);
+            }
+            (emitSpirv, HlslGeometryInvocationInput.Plan? invocationPlan) = HlslGeometryInvocationInput.Lower(emitSpirv);
             source = _driver.Emit(emitSpirv, plan);
             if (source is not null && positionInputLocation is uint sentinelLocation)
             {
                 source = LegacyDx11GeometryPositionInput.RestoreSemantic(source, sentinelLocation);
+            }
+            if (source is not null && invocationPlan is not null)
+            {
+                source = HlslGeometryInvocationInput.Restore(source, invocationPlan);
             }
         }
         else
