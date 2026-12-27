@@ -126,6 +126,162 @@ public sealed partial class ShaderLabVariantTests
         AssertRoutes(shader, Write(shader), [0, 1, 2, 3]);
     }
 
+    private const string EmitHelper = """
+        void EmitHelper(bool enabled, inout TriangleStream<SPIRV_Cross_Output> sink)
+        {
+            SPIRV_Cross_Output o;
+            if (enabled) sink.Append(o);
+        }
+        """;
+
+    private static UnitySerializedPass EmissionPass(string body, string helpers = "", string kind = "TriangleStream")
+    {
+        var pass = Pass(GeometryFixture([], [0]));
+        string prefix = GeometryBody[..GeometryBody.IndexOf("[maxvertexcount", StringComparison.Ordinal)];
+        pass.ProgGeometry!.SubPrograms.Single().SourceCode = (prefix + $$"""
+            {{helpers}}
+            [maxvertexcount(3)]
+            void main(triangle SPIRV_Cross_Input stage_input[3], inout TriangleStream<SPIRV_Cross_Output> entry_stream)
+            {
+                SPIRV_Cross_Output o;
+                {{body}}
+            }
+            """).Replace("TriangleStream", kind);
+        return pass;
+    }
+
+    private static void AssertEmissionRejected(UnitySerializedPass pass)
+    {
+        var rows = pass.EnumerateProgramSlots().SelectMany(slot => slot.Program.SubPrograms).ToArray();
+        var before = rows.Select(row => row.SourceCode).ToArray();
+        var result = LegacyDx11GeometryInterfaceLinker.Link(pass);
+        Assert.False(result.Success);
+        Assert.StartsWith("UNPROVEN_GEOMETRY_EMISSION", result.Diagnostic);
+        Assert.Empty(result.SourceProofs);
+        Assert.Equal(0, result.CompatibleTriples);
+        Assert.Equal(before, rows.Select(row => row.SourceCode));
+    }
+
+    [Theory]
+    [InlineData("TriangleStream")]
+    [InlineData("LineStream")]
+    [InlineData("PointStream")]
+    public void FurEntryForwardsStreamThroughRenamedParametersAndOrdinaryOverloads(string kind)
+    {
+        const string helpers = """
+            cbuffer Foo : register(b0) { float _FurLength; };
+            tbuffer Bar : register(t1) { float _Scale; };
+            struct LocalData { float x; };
+            float Scale(float x) { return x * _Scale; }
+            float2 Scale(float2 x) { return x * _Scale; }
+            void Emit(inout TriangleStream<SPIRV_Cross_Output> target, float4 v)
+            {
+                SPIRV_Cross_Output output;
+                output.pos = v;
+                output.data = Scale(v.x) + v;
+                target.Append(output);
+            }
+            void geom_main(SPIRV_Cross_Input vertices[3], inout TriangleStream<SPIRV_Cross_Output> stream)
+            {
+                for (int i = 0; i < 3; i++)
+                    if (0.0 < _FurLength) Emit(stream, vertices[i].v);
+            }
+            """;
+        var pass = EmissionPass("geom_main(stage_input, entry_stream);", helpers, kind);
+        var result = LegacyDx11GeometryInterfaceLinker.Link(pass);
+        Assert.True(result.Success, result.Diagnostic);
+        Assert.Equal(1, result.CompatibleTriples);
+        Assert.Equal(3, result.SourceProofs.Count);
+    }
+
+    [Theory]
+    [InlineData("i < 3")]
+    [InlineData("a <= b")]
+    [InlineData("x << 1")]
+    [InlineData("x >> 1")]
+    [InlineData("a >= b && x != y")]
+    [InlineData("values[index(a, b)]")]
+    [InlineData("check({1, 2}, x)")]
+    [InlineData("check(\"),\", ',')")]
+    public void StreamArgumentSurvivesOperatorsAndNestedDelimiters(string expression)
+    {
+        var pass = EmissionPass($"EmitHelper({expression}, entry_stream);", EmitHelper);
+        var result = LegacyDx11GeometryInterfaceLinker.Link(pass);
+        Assert.True(result.Success, result.Diagnostic);
+        AssertEmissionRejected(EmissionPass($"EmitHelper({expression}, other);", EmitHelper));
+    }
+
+    [Theory]
+    [InlineData("if (false) { entry_stream.Append(o); }")]
+    [InlineData("if (0) entry_stream.Append(o);")]
+    [InlineData("if (0.0f) entry_stream.Append(o);")]
+    [InlineData("if (0 == 1) entry_stream.Append(o);")]
+    [InlineData("if (2 == 3) { entry_stream.Append(o); }")]
+    [InlineData("if ((0 == 1)) entry_stream.Append(o);")]
+    [InlineData("if (true) {} else { entry_stream.Append(o); }")]
+    [InlineData("if (true) if (false) entry_stream.Append(o); else return;")]
+    [InlineData("if (1 != 1) entry_stream.Append(o);")]
+    [InlineData("if (2 <= 1 || 1 >= 2) entry_stream.Append(o);")]
+    [InlineData("if (!(2 == 2) && enabled) entry_stream.Append(o);")]
+    [InlineData("for (; 0 == 1;) entry_stream.Append(o);")]
+    [InlineData("for (; false;) { geom_main(stage_input, entry_stream); }")]
+    [InlineData("for (; false; geom_main(stage_input, entry_stream)) {}")]
+    [InlineData("while (false) entry_stream.Append(o);")]
+    [InlineData("while (true) { break; entry_stream.Append(o); }")]
+    [InlineData("switch (0) { case 0: break; default: entry_stream.Append(o); }")]
+    [InlineData("switch (1) { default: entry_stream.Append(o); case 1: return; }")]
+    [InlineData("return; geom_main(stage_input, entry_stream);")]
+    [InlineData("/* entry_stream.Append(o); */ // geom_main(stage_input, entry_stream);")]
+    [InlineData("log(\"entry_stream.Append(o);\");")]
+    [InlineData("obj.entry_stream.Append(o);")]
+    [InlineData("obj->entry_stream.Append(o);")]
+    [InlineData("geom_main(stage_input, other);")]
+    [InlineData("geom_main(entry_stream, stage_input);")]
+    [InlineData("entry_stream.RestartStrip();")]
+    public void UnreachableOrUnboundStreamCannotProveEmission(string body)
+    {
+        const string helper = """
+            void geom_main(SPIRV_Cross_Input input[3], inout TriangleStream<SPIRV_Cross_Output> output)
+            {
+                SPIRV_Cross_Output o;
+                output.Append(o);
+            }
+            """;
+        AssertEmissionRejected(EmissionPass(body, helper));
+    }
+
+    [Theory]
+    [InlineData("if (0 < i) entry_stream.Append(o);")]
+    [InlineData("if (0.0 < _FurLength) { entry_stream.Append(o); }")]
+    [InlineData("if (1 == mode) entry_stream.Append(o);")]
+    [InlineData("while (true) { entry_stream.Append(o); break; }")]
+    [InlineData("if (false) return; else entry_stream.Append(o);")]
+    [InlineData("if (0 == 0) entry_stream.Append(o);")]
+    [InlineData("if (2 != 3 && 2 <= 2) entry_stream.Append(o);")]
+    [InlineData("[loop] for (;;) { entry_stream.Append(o); break; }")]
+    [InlineData("if (false) if (true) return; else return; entry_stream.Append(o);")]
+    [InlineData("switch (0) { case 0: case 1: entry_stream.Append(o); break; }")]
+    [InlineData("switch (2) { case 0: break; default: entry_stream.Append(o); }")]
+    [InlineData("switch (mode) { case 0: break; default: entry_stream.Append(o); }")]
+    [InlineData("do { entry_stream.Append(o); } while (false);")]
+    [InlineData("if (false) do { return; } while (false); else entry_stream.Append(o);")]
+    public void LiveEmissionSurvivesControlFlow(string body)
+    {
+        var result = LegacyDx11GeometryInterfaceLinker.Link(EmissionPass(body));
+        Assert.True(result.Success, result.Diagnostic);
+    }
+
+    [Fact]
+    public void MutualHelperCycleWithoutAppendTerminatesAndRejects()
+    {
+        const string helpers = """
+            void CycleB(inout TriangleStream<SPIRV_Cross_Output> s);
+            void CycleA(inout TriangleStream<SPIRV_Cross_Output> s) { CycleB(s); }
+            void CycleB(inout TriangleStream<SPIRV_Cross_Output> s) { CycleA(s); }
+            """;
+        AssertEmissionRejected(EmissionPass("CycleA(entry_stream);", helpers));
+    }
+
     [Theory]
     [InlineData("empty-stream")]
     [InlineData("return-only")]
@@ -174,7 +330,7 @@ public sealed partial class ShaderLabVariantTests
             case "constant-false": gs.SourceCode = gs.SourceCode!.Replace(
                 "geometry_stream.Append(o);", "if (false) { geometry_stream.Append(o); }"); break;
             case "type": gs.SourceCode = gs.SourceCode!.Replace("float4 v", "float2 v"); break;
-            case "topology": gs.SourceCode = gs.SourceCode!.Replace("TriangleStream", "PointStream"); break;
+            case "topology": gs.SourceCode = gs.SourceCode!.Replace("TriangleStream", "InvalidStream"); break;
             case "max": gs.SourceCode = gs.SourceCode!.Replace("count(3)", "count(0)"); break;
             case "instance": gs.SourceCode = "[instance(2)]\n" + gs.SourceCode; break;
             case "position": gs.SourceCode = gs.SourceCode!.Replace("SV_Position", "TEXCOORD6"); break;

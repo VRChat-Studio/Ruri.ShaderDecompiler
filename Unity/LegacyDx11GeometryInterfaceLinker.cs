@@ -40,6 +40,7 @@ public sealed class LegacyDx11GeometrySourceProof
 /// </summary>
 public static class LegacyDx11GeometryInterfaceLinker
 {
+    private const string StreamPattern = @"(?:Triangle|Line|Point)Stream";
     private const string PrimitiveIdSemantic = "SV_PrimitiveID";
     private const string PrimitiveIdParameter = "_ruri_geometry_primitive_id";
     private sealed class Unsupported : Exception { public Unsupported(string message) : base(message) { } }
@@ -338,17 +339,19 @@ public static class LegacyDx11GeometryInterfaceLinker
         foreach (Field field in model.Output.Fields.Where(f => f.System)) ValidateSystem(field, stage, false);
         if (stage == "Geometry")
         {
-            const string entry = @"\[maxvertexcount\((?<max>\d+)\)\]\s*void\s+main\(\s*triangle\s+SPIRV_Cross_Input\s+stage_input\[3\]\s*,\s*inout\s+TriangleStream<SPIRV_Cross_Output>\s+(?<stream>geometry_stream)(?<primitive>\s*,\s*uint\s+" + PrimitiveIdParameter + @"\s*:\s*" + PrimitiveIdSemantic + @")?\s*\)\s*\{";
+            const string entry = @"\[\s*maxvertexcount\s*\(\s*(?<max>\d+)\s*\)\s*\]\s*void\s+main\s*\(\s*"
+                + @"triangle\s+SPIRV_Cross_Input\s+stage_input\s*\[\s*3\s*\]\s*,\s*inout\s+(?<kind>" + StreamPattern + @")"
+                + @"\s*<\s*SPIRV_Cross_Output\s*>\s+(?<stream>[A-Za-z_]\w*)"
+                + @"(?<primitive>\s*,\s*uint\s+" + PrimitiveIdParameter + @"\s*:\s*" + PrimitiveIdSemantic + @")?\s*\)\s*\{";
             var matches = Regex.Matches(model.Mask, entry);
             if (matches.Count != 1 || !Int32.TryParse(matches[0].Groups["max"].Value, out int max) || max < 1 || max > 1024)
-                throw new Unsupported("UNSUPPORTED_GEOMETRY_ENTRY: expected one triangle[3]/TriangleStream/maxvertexcount");
+                throw new Unsupported("UNSUPPORTED_GEOMETRY_ENTRY: expected one triangle[3] input, output stream and maxvertexcount");
             if (!model.Output.Fields.Any(f => f.Semantic.Equals("SV_Position", StringComparison.OrdinalIgnoreCase) && f.Type == "float4"))
                 throw new Unsupported("MISSING_GEOMETRY_SV_POSITION");
-            if (Regex.Matches(model.Mask, @"\bTriangleStream\s*<\s*(?<type>[A-Za-z_]\w*)\s*>").Cast<Match>().Any(m => m.Groups["type"].Value != "SPIRV_Cross_Output")
-                || Regex.IsMatch(model.Mask, @"\b(?:PointStream|LineStream)\s*<|\[\s*instance\s*\("))
+            if (Regex.IsMatch(model.Mask, @"\b" + StreamPattern + @"\s*<\s*(?!SPIRV_Cross_Output\s*>)[A-Za-z_]\w*|\[\s*instance\s*\("))
                 throw new Unsupported("UNSUPPORTED_GEOMETRY_STREAM_TOPOLOGY");
             PlanPrimitiveIdInput(model, matches[0], allowPadding);
-            RequireReachableGeometryEmission(model.Mask, matches[0]);
+            new GeometryEmission(model.Mask, matches[0]).RequireReachableAppend();
         }
         else if (Regex.Matches(model.Mask, @"\bSPIRV_Cross_Output\s+main\(\s*SPIRV_Cross_Input\s+stage_input\s*\)\s*\{").Count != 1)
             throw new Unsupported("UNSUPPORTED_ENTRY_SHAPE: " + stage);
@@ -356,30 +359,329 @@ public static class LegacyDx11GeometryInterfaceLinker
         return model;
     }
 
-    private static void RequireReachableGeometryEmission(string source, Match entry)
+    // Only aliases of the entry stream cross call boundaries. Ordinary parameters
+    // remain runtime unknowns. The worklist also handles forward calls and cycles.
+    private sealed class GeometryEmission
     {
-        // Mask() has already removed comments and string literals while retaining
-        // offsets. Restrict the proof to main's brace-matched body so an unused
-        // helper cannot manufacture an emission witness.
-        int open = entry.Index + entry.Length - 1;
-        int close = MatchingBrace(source, open);
-        string body = source[(open + 1)..close];
-        if (Regex.IsMatch(body, @"\b(?:if|while)\s*\(\s*(?:false\b|true\b|0+(?:\.0+)?(?:[fFuUlL]+)?\b|1+(?:\.0+)?(?:[fFuUlL]+)?\b|!\s*(?:true|false)\b)",
-                RegexOptions.CultureInvariant))
-            throw new Unsupported("UNPROVEN_GEOMETRY_EMISSION_CONSTANT_BRANCH");
-        if (!Regex.IsMatch(body, @"\bgeometry_stream\s*\.\s*Append\s*\(", RegexOptions.CultureInvariant))
-            throw new Unsupported("UNPROVEN_GEOMETRY_EMISSION");
-    }
+        private static readonly Regex Token = new(
+            @"[A-Za-z_]\w*|0[xX][\da-fA-F]+[uUlL]*|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?[fFhHuUlL]*|"
+            + @"==|!=|<=|>=|&&|\|\||<<|>>|->|\+\+|--|\+=|-=|\*=|/=|%=|&=|\|=|\^=|::|\S",
+            RegexOptions.CultureInvariant);
+        private readonly string[] _tokens;
+        private readonly int[] _pair;
+        private readonly string _kind;
+        private sealed record Function(int BodyOpen, string?[] StreamParameters);
+        private readonly Dictionary<string, List<Function>> _functions = new(StringComparer.Ordinal);
+        private readonly Queue<(int BodyOpen, HashSet<string> Bindings)> _pending = new();
+        private HashSet<string> _bindings = new(StringComparer.Ordinal);
+        private bool _emitted;
 
-    private static int MatchingBrace(string source, int open)
-    {
-        int depth = 0;
-        for (int i = open; i < source.Length; i++)
+        public GeometryEmission(string mask, Match entry)
         {
-            if (source[i] == '{') depth++;
-            else if (source[i] == '}' && --depth == 0) return i;
+            _kind = entry.Groups["kind"].Value;
+            var tokens = new List<string>();
+            int main = -1;
+            foreach (var match in Token.EnumerateMatches(mask))
+            {
+                if (match.Index == entry.Index + entry.Length - 1) main = tokens.Count;
+                tokens.Add(mask.Substring(match.Index, match.Length));
+            }
+            _tokens = tokens.ToArray();
+            _pair = new int[_tokens.Length];
+            var stack = new Stack<int>();
+            for (int i = 0; i < _tokens.Length; i++)
+            {
+                if (_tokens[i] is "(" or "[" or "{") stack.Push(i);
+                if (_tokens[i] is not (")" or "]" or "}")) continue;
+                if (!stack.TryPop(out int open) || (_tokens[open], _tokens[i]) is not (("(", ")") or ("[", "]") or ("{", "}")))
+                    throw new Unsupported("UNPROVEN_GEOMETRY_ENTRY_BRACES");
+                _pair[open] = i;
+                _pair[i] = open;
+            }
+            if (stack.Count != 0 || main < 0) throw new Unsupported("UNPROVEN_GEOMETRY_ENTRY_BRACES");
+            IndexFunctions();
+            _pending.Enqueue((main, [entry.Groups["stream"].Value]));
         }
-        throw new Unsupported("UNPROVEN_GEOMETRY_ENTRY_BRACES");
+
+        private void IndexFunctions()
+        {
+            for (int body = 0; body < _tokens.Length; body++)
+            {
+                if (_tokens[body] != "{") continue;
+                // Only top-level return-type/name/parameter-list prefixes define functions.
+                // Skip structs, initializers and cbuffer/tbuffer ': register(...)' blocks.
+                if (body > 0 && _tokens[body - 1] == ")")
+                {
+                    int open = _pair[body - 1];
+                    if (open >= 2 && Identifier(_tokens[open - 2]) && Identifier(_tokens[open - 1])
+                        && _tokens[open - 1] != "register")
+                        IndexFunction(_tokens[open - 1], open, body);
+                }
+                body = _pair[body];
+            }
+        }
+
+        private static bool Identifier(string token) => char.IsAsciiLetter(token[0]) || token[0] == '_';
+
+        private void IndexFunction(string name, int open, int body)
+        {
+            var args = SplitArguments(open);
+            var streams = new string?[args.Count];
+            for (int i = 0; i < args.Count; i++)
+            {
+                var (start, end) = args[i];
+                if (_tokens.AsSpan(start, end - start) is ["inout", var kind, "<", "SPIRV_Cross_Output", ">", var formal]
+                    && kind == _kind && Identifier(formal)) streams[i] = formal;
+            }
+            if (streams.All(s => s == null)) return;
+            if (!_functions.TryGetValue(name, out var list)) _functions[name] = list = [];
+            list.Add(new(body, streams));
+        }
+
+        // Mask hides delimiters inside quoted literals. Only (), [] and {} nest here.
+        // Comparisons and shifts never change the argument boundaries.
+        private List<(int Start, int End)> SplitArguments(int open, string separator = ",")
+        {
+            var args = new List<(int, int)>();
+            int start = open + 1, close = _pair[open];
+            if (start == close) return args;
+            for (int i = start; i < close; i++)
+            {
+                if (_tokens[i] is "(" or "[" or "{") i = _pair[i];
+                else if (_tokens[i] == separator)
+                {
+                    args.Add((start, i));
+                    start = i + 1;
+                }
+            }
+            args.Add((start, close));
+            return args;
+        }
+
+        public void RequireReachableAppend()
+        {
+            var visited = new HashSet<(int BodyOpen, string Bindings)>();
+            while (_pending.TryDequeue(out var call))
+            {
+                _bindings = call.Bindings;
+                if (!visited.Add((call.BodyOpen, string.Join(",", _bindings.Order(StringComparer.Ordinal))))) continue;
+                Block(call.BodyOpen + 1, _pair[call.BodyOpen]);
+            }
+            if (!_emitted) throw new Unsupported("UNPROVEN_GEOMETRY_EMISSION");
+        }
+
+        private void Inspect(int start, int end)
+        {
+            for (int i = start; i + 1 < end; i++)
+            {
+                if (i > start && _tokens[i - 1] is "." or "->" or "::") continue;
+                if (i + 3 < end && _tokens[i + 1] == "." && _tokens[i + 2] == "Append" && _tokens[i + 3] == "("
+                    && _pair[i + 3] > i + 4 && _bindings.Contains(_tokens[i])) _emitted = true;
+                if (_tokens[i + 1] != "(" || !_functions.TryGetValue(_tokens[i], out var functions)) continue;
+                var args = SplitArguments(i + 1);
+                var positions = new List<int>();
+                for (int j = 0; j < args.Count; j++)
+                {
+                    var (first, last) = args[j];
+                    StripParentheses(ref first, ref last);
+                    if (first + 1 == last && _bindings.Contains(_tokens[first])) positions.Add(j);
+                }
+                if (positions.Count == 0) continue;
+                Function? target = null;
+                foreach (var function in functions)
+                {
+                    var parameters = function.StreamParameters;
+                    if (parameters.Length != args.Count || positions.Any(p => parameters[p] == null)) continue;
+                    if (target != null) throw new Unsupported("UNPROVEN_GEOMETRY_EMISSION_AMBIGUOUS_CALL: " + _tokens[i]);
+                    target = function;
+                }
+                if (target != null)
+                    _pending.Enqueue((target.BodyOpen, positions.Select(p => target.StreamParameters[p]!).ToHashSet(StringComparer.Ordinal)));
+            }
+        }
+
+        // A statement can have multiple exits when its condition is dynamic. Return
+        // has no local successor. Loops and switches consume their own breaks.
+        [Flags]
+        private enum Flow { None = 0, Next = 1, Break = 2, Continue = 4 }
+
+        private Flow Block(int start, int end)
+        {
+            Flow flow = Flow.Next;
+            while (start < end && flow.HasFlag(Flow.Next))
+                flow = (flow & ~Flow.Next) | Statement(ref start, end, true);
+            return flow;
+        }
+
+        // Consume exactly one statement even on a dead edge, so dangling else and
+        // the first live statement after an unbraced branch retain their scopes.
+        private Flow Statement(ref int pos, int end, bool live)
+        {
+            while (pos < end && _tokens[pos] == "[") pos = _pair[pos] + 1;
+            if (pos >= end) throw new Unsupported("UNPROVEN_GEOMETRY_EMISSION_STATEMENT");
+            int start = pos;
+            string keyword = _tokens[pos++];
+            if (keyword == "{")
+            {
+                pos = _pair[start] + 1;
+                return live ? Block(start + 1, pos - 1) : Flow.None;
+            }
+            if (keyword is "if" or "while" or "for" or "switch")
+            {
+                int open = pos;
+                if (open >= end || _tokens[open] != "(") throw new Unsupported("UNPROVEN_GEOMETRY_EMISSION_CONDITION");
+                int close = _pair[open];
+                pos = close + 1;
+                if (keyword == "switch")
+                {
+                    if (pos >= end || _tokens[pos] != "{") throw new Unsupported("UNPROVEN_GEOMETRY_EMISSION_SWITCH");
+                    int body = pos;
+                    pos = _pair[body] + 1;
+                    if (!live) return Flow.None;
+                    Inspect(open + 1, close);
+                    return Switch(body, Constant(open + 1, close));
+                }
+                int first = open + 1, last = close;
+                if (keyword == "for")
+                {
+                    var clauses = SplitArguments(open, ";");
+                    if (clauses.Count != 3) throw new Unsupported("UNPROVEN_GEOMETRY_EMISSION_FOR");
+                    (first, last) = clauses[1];
+                }
+                if (live) Inspect(open + 1, last);
+                bool? condition = first == last ? true : Truth(Constant(first, last));
+                Flow bodyFlow = Statement(ref pos, end, live && condition != false);
+                if (keyword == "if")
+                {
+                    Flow alternative = Flow.Next;
+                    if (pos < end && _tokens[pos] == "else")
+                    {
+                        pos++;
+                        alternative = Statement(ref pos, end, live && condition != true);
+                    }
+                    return condition switch { true => bodyFlow, false => alternative, null => bodyFlow | alternative };
+                }
+                if (live && keyword == "for" && condition != false && (bodyFlow & (Flow.Next | Flow.Continue)) != 0)
+                    Inspect(last + 1, close);
+                return condition != true || bodyFlow.HasFlag(Flow.Break) ? Flow.Next : Flow.None;
+            }
+            if (keyword == "do")
+            {
+                Flow body = Statement(ref pos, end, live);
+                if (pos + 1 >= end || _tokens[pos] != "while" || _tokens[pos + 1] != "(")
+                    throw new Unsupported("UNPROVEN_GEOMETRY_EMISSION_DO");
+                int open = pos + 1;
+                int close = _pair[open];
+                pos = close + 1;
+                if (pos >= end || _tokens[pos] != ";")
+                    throw new Unsupported("UNPROVEN_GEOMETRY_EMISSION_DO");
+                pos++;
+                bool repeats = (body & (Flow.Next | Flow.Continue)) != 0;
+                if (live && repeats) Inspect(open + 1, close);
+                return body.HasFlag(Flow.Break) || repeats && Truth(Constant(open + 1, close)) != true ? Flow.Next : Flow.None;
+            }
+            pos = start;
+            while (pos < end && _tokens[pos] != ";")
+                pos = _tokens[pos] is "(" or "[" or "{" ? _pair[pos] + 1 : pos + 1;
+            if (pos == end) throw new Unsupported("UNPROVEN_GEOMETRY_EMISSION_STATEMENT");
+            if (live) Inspect(start, pos);
+            pos++;
+            return keyword switch
+            {
+                "break" => Flow.Break, "continue" => Flow.Continue, "return" or "discard" => Flow.None, _ => Flow.Next,
+            };
+        }
+
+        private Flow Switch(int open, double? selector)
+        {
+            // Resolve the dispatch before scanning bodies: default may precede the
+            // matching label. An unknown selector can enter at any label.
+            var labels = new List<(int Label, int Start)>();
+            int match = -1, fallback = -1, end = _pair[open];
+            for (int i = open + 1; i < end; i++)
+            {
+                if (_tokens[i] is "(" or "[" or "{") { i = _pair[i]; continue; }
+                if (_tokens[i] is not ("case" or "default")) continue;
+                int label = i;
+                while (i < end && _tokens[i] != ":") i++;
+                if (i == end) throw new Unsupported("UNPROVEN_GEOMETRY_EMISSION_SWITCH");
+                if (_tokens[label] == "default") fallback = labels.Count;
+                else if (Constant(label + 1, i) is not double value) selector = null;
+                else if (value == selector) match = labels.Count;
+                labels.Add((label, i + 1));
+            }
+            int selected = match >= 0 ? match : fallback;
+            Flow exits = selected < 0 ? Flow.Next : Flow.None;
+            bool fallThrough = false;
+            for (int i = 0; i < labels.Count; i++)
+            {
+                if (selector != null && i != selected && !fallThrough) continue;
+                Flow flow = Block(labels[i].Start, i + 1 < labels.Count ? labels[i + 1].Label : end);
+                if (flow.HasFlag(Flow.Break)) exits |= Flow.Next;
+                exits |= flow & Flow.Continue;
+                fallThrough = flow.HasFlag(Flow.Next);
+            }
+            return fallThrough ? exits | Flow.Next : exits;
+        }
+
+        private void StripParentheses(ref int start, ref int end)
+        {
+            while (start < end && _tokens[start] == "(" && _pair[start] == end - 1)
+            {
+                start++;
+                end--;
+            }
+        }
+
+        private static bool? Truth(double? number) => number.HasValue ? number != 0 : null;
+        private static double? Scalar(bool? truth) => truth switch { true => 1, false => 0, null => null };
+
+        // Fold complete scalar expressions only. Split at the rightmost operator
+        // of lowest precedence. Unknown operands keep runtime branches reachable.
+        private double? Constant(int start, int end)
+        {
+            StripParentheses(ref start, ref end);
+            if (start >= end) return null;
+            if (start + 1 == end)
+            {
+                string token = _tokens[start];
+                if (token == "true") return 1;
+                if (token == "false") return 0;
+                if (token.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                    return uint.TryParse(token[2..].TrimEnd('u', 'U', 'l', 'L'), NumberStyles.HexNumber,
+                        CultureInfo.InvariantCulture, out uint hex) ? hex : null;
+                return double.TryParse(token.TrimEnd('u', 'U', 'l', 'L', 'f', 'F', 'h', 'H'), NumberStyles.Float,
+                    CultureInfo.InvariantCulture, out double number) && double.IsFinite(number) ? number : null;
+            }
+            int split = -1, precedence = int.MaxValue;
+            for (int i = start; i < end; i++)
+            {
+                if (_tokens[i] is "(" or "[" or "{") { i = _pair[i]; continue; }
+                int rank = _tokens[i] switch
+                {
+                    "||" => 1, "&&" => 2, "==" or "!=" => 3, "<" or ">" or "<=" or ">=" => 4,
+                    "?" or ":" or "," or "=" => 0, _ => -1,
+                };
+                if (rank == 0) return null;
+                if (rank > 0 && rank <= precedence) (split, precedence) = (i, rank);
+            }
+            if (split < 0)
+                return _tokens[start] switch
+                {
+                    "!" => Scalar(!Truth(Constant(start + 1, end))),
+                    "-" => -Constant(start + 1, end), "+" => Constant(start + 1, end), _ => null,
+                };
+            double? left = Constant(start, split), right = Constant(split + 1, end);
+            if (_tokens[split] == "&&") return Scalar(Truth(left) & Truth(right));
+            if (_tokens[split] == "||") return Scalar(Truth(left) | Truth(right));
+            if (left == null || right == null) return null;
+            return Scalar(_tokens[split] switch
+            {
+                "==" => left == right, "!=" => left != right,
+                "<" => left < right, ">" => left > right, "<=" => left <= right, ">=" => left >= right,
+                _ => null,
+            });
+        }
     }
 
     private static void PlanPrimitiveIdInput(Model model, Match entry, bool allowPadding)
@@ -451,7 +753,7 @@ public static class LegacyDx11GeometryInterfaceLinker
                 throw new Unsupported("UNSUPPORTED_INTERFACE_BITCAST");
         }
         foreach (Match generic in Regex.Matches(body, @"\b(?<container>[A-Za-z_]\w*)\s*<\s*SPIRV_Cross_(?<kind>Input|Output)\s*>"))
-            if (generic.Groups["container"].Value != "TriangleStream" || generic.Groups["kind"].Value != "Output")
+            if (!Regex.IsMatch(generic.Groups["container"].Value, @"\A" + StreamPattern + @"\z") || generic.Groups["kind"].Value != "Output")
                 throw new Unsupported("UNSUPPORTED_BUFFER_BACKED_INTERFACE_LAYOUT");
     }
     private static Interface ParseInterface(string source, string name)
@@ -485,7 +787,7 @@ public static class LegacyDx11GeometryInterfaceLinker
     private static string Hash(string source) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(source))).ToLowerInvariant();
     private static string Mask(string source)
     {
-        // Preserve offsets/newlines while excluding comments and string literals.
-        return Regex.Replace(source, @"//[^\r\n]*|/\*[\s\S]*?\*/|""(?:\\.|[^""\\])*""", m => new string(m.Value.Select(c => c == '\r' || c == '\n' ? c : ' ').ToArray()));
+        // Preserve offsets/newlines while excluding comments and quoted literals.
+        return Regex.Replace(source, @"//[^\r\n]*|/\*[\s\S]*?\*/|""(?:\\.|[^""\\])*""|'(?:\\.|[^'\\])*'", m => new string(m.Value.Select(c => c == '\r' || c == '\n' ? c : ' ').ToArray()));
     }
 }
