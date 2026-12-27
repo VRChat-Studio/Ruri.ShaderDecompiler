@@ -110,7 +110,7 @@ internal sealed class DecompilePipeline
                 : injected;
             string source = legacyTessellation
                 ? LegacyDx11TessellationEmitter.Emit(binary, HlslStructTypeNaming.Disambiguate(injected, plan.FlattenedBlocks), plan, _driver)
-                : Emit(emission, symbols, plan, spirv, format == ShaderBinaryFormat.Dxbc ? binary : null);
+                : Emit(emission, symbols, plan, format == ShaderBinaryFormat.Dxbc ? binary : null);
 
             result.Success = true;
             result.FailedStage = DecompileStage.Completed;
@@ -359,8 +359,7 @@ internal sealed class DecompilePipeline
         return plan;
     }
 
-    private string Emit(byte[] spirv, SerializedProgramData symbols, EmissionPlan plan,
-        byte[] beforeStructuring, byte[]? dxbc)
+    private string Emit(byte[] spirv, SerializedProgramData symbols, EmissionPlan plan, byte[]? dxbc)
     {
         spirv = HlslStructTypeNaming.Disambiguate(spirv, plan.FlattenedBlocks);
         string? source;
@@ -376,7 +375,8 @@ internal sealed class DecompilePipeline
             {
                 (emitSpirv, positionInputLocation) = LegacyDx11GeometryPositionInput.Lower(emitSpirv);
             }
-            (emitSpirv, HlslGeometrySystemInputs.Plan? systemInputs) = HlslGeometrySystemInputs.Lower(emitSpirv, beforeStructuring);
+            (emitSpirv, HlslGeometrySystemInputs.Plan? systemInputs) = HlslGeometrySystemInputs.Lower(
+                emitSpirv, _structurer.MergedUniforms, plan.EntryPoint.Name);
             source = _driver.Emit(emitSpirv, plan);
             if (source is not null && positionInputLocation is uint sentinelLocation)
             {

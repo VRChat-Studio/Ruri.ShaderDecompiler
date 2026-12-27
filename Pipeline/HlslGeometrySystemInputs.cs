@@ -1,8 +1,10 @@
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.RegularExpressions;
-using Ruri.ShaderTools.Spirv;
 using Ruri.ShaderTools.Pipeline.Naming;
+using Ruri.ShaderTools.Spirv;
+using Ruri.ShaderTools.Spirv.Interstage;
 using Ruri.ShaderTools.Spirv.SymbolInjection;
 using Silk.NET.SPIRV;
 using Decoration = Ruri.ShaderTools.Spirv.Decoration;
@@ -32,9 +34,10 @@ internal static class HlslGeometrySystemInputs
     }
 
     internal sealed record Plan(IReadOnlyList<Input> Inputs, uint? Invocations,
-        GeometryVertexInput? MissingVertices = null);
+        GeometryVertexInput Topology, bool Stripped = false);
 
-    public static (byte[] Spirv, Plan? Plan) Lower(byte[] bytes, byte[]? beforeStructuring = null)
+    public static (byte[] Spirv, Plan? Plan) Lower(byte[] bytes, IReadOnlyDictionary<uint, uint>? mergedUniforms = null,
+        string? entryName = null)
     {
         var words = MemoryMarshal.Cast<byte, uint>(bytes.AsSpan());
         if (words.Length < SpirvModule.HeaderWordCount || bytes.Length % sizeof(uint) != 0 || words[0] != SpirvModule.MagicNumber)
@@ -45,11 +48,17 @@ internal static class HlslGeometrySystemInputs
 
         SpirvModule module = SpirvModule.Parse(bytes);
         var entries = module.Instructions.Where(i => i.OpCode == OpEntryPoint).ToList();
-        if (!entries.Any(i => i.WordCount >= 4 && (ExecutionModel)i[1] == ExecutionModel.Geometry))
-            return (bytes, null);
+        var entry = entries.FirstOrDefault(i => i.WordCount >= 4 && (ExecutionModel)i[1] == ExecutionModel.Geometry
+            && (entryName == null || Encoding.UTF8.GetString(SpirvLiteral.EntryPointName(i.Words, out _)) == entryName));
+        if (entry == null) return (bytes, null);
+        uint entryId = entry[2];
+        SpirvLiteral.EntryPointName(entry.Words, out int interfaceStart);
+        var interfaceIds = entry.Words[interfaceStart..].ToArray();
 
         int bound = module.IdBound;
         var definitions = new Dictionary<uint, SpirvInstruction>();
+        var storage = new Dictionary<uint, uint>();
+        var memberBlocks = new HashSet<uint>();
         var decorations = new List<SpirvInstruction>();
         foreach (var inst in module.Instructions)
         {
@@ -60,9 +69,10 @@ internal static class HlslGeometrySystemInputs
                     throw new InvalidOperationException($"Duplicate or out-of-bound SPIR-V result ID %{id}.");
             }
 
+            if (inst.OpCode == OpVariable && inst.WordCount >= 4) storage.Add(inst[2], inst[3]);
             if (inst.OpCode == OpMemberDecorate && inst.WordCount >= 5
                 && inst[3] == Decoration.BuiltIn && (BuiltIn)inst[4] is BuiltIn.InvocationId or BuiltIn.PrimitiveId)
-                throw new InvalidOperationException("Unsupported geometry Input struct block carrying a geometry system value.");
+                memberBlocks.Add(inst[1]);
             if (inst.OpCode != OpDecorate) continue;
             if (inst.WordCount < 3 || inst[2] == Decoration.BuiltIn && inst.WordCount != 4)
                 throw new InvalidOperationException("Malformed geometry OpDecorate.");
@@ -70,22 +80,37 @@ internal static class HlslGeometrySystemInputs
                 decorations.Add(inst);
         }
 
-        // Geometry can read and write PrimitiveId in the same entry.
-        decorations.RemoveAll(d => d[3] == (uint)BuiltIn.PrimitiveId
-            && definitions.GetValueOrDefault(d[1]) is { OpCode: OpVariable, WordCount: >= 4 } v
-            && v[3] == StorageClass.Output);
-        if (decorations.Count == 0 && (entries.Count != 1 || definitions.Values.Any(i =>
-            i.OpCode == OpVariable && i.WordCount >= 4 && i[3] == StorageClass.Input)))
-            return (bytes, null);
+        // Decorations are module-wide. Only the selected entry's input interface
+        // (including variables reached through helper calls) can require lowering.
+        var referenced = new InterfaceUsage(module, storage).ReferencedVariables(entryId);
+        var selected = interfaceIds.ToHashSet();
+        selected.UnionWith(referenced.Where(id => storage[id] == StorageClass.Input));
+        // Group member targets are block types, including elements of input arrays.
+        foreach (var decoration in decorations)
+        {
+            if (definitions.GetValueOrDefault(decoration[1])?.OpCode != OpDecorationGroup) continue;
+            foreach (var group in module.Instructions.Where(i => i.OpCode is OpGroupDecorate or OpGroupMemberDecorate
+                && i.WordCount >= 2 && i[1] == decoration[1]))
+            {
+                for (int i = 2; i < group.WordCount; i += group.OpCode == OpGroupDecorate ? 1 : 2)
+                {
+                    if (selected.Contains(group[i]) && storage.GetValueOrDefault(group[i]) == StorageClass.Input)
+                        throw new InvalidOperationException("Unsupported decoration group carrying a geometry system value.");
+                    if (group.OpCode == OpGroupMemberDecorate) memberBlocks.Add(group[i]);
+                }
+            }
+        }
+        var inputTypes = GeometryVertexInput.InputTypes(selected, definitions, memberBlocks);
+        decorations.RemoveAll(d => !inputTypes.ContainsKey(d[1]));
         if (entries.Count != 1)
+        {
+            if (decorations.Count == 0) return (bytes, null);
             throw new InvalidOperationException("Single-entry geometry module required for system input lowering.");
-
-        SpirvInstruction entry = entries[0];
-        uint entryId = entry[2];
+        }
+        bool needsPlan = decorations.Count != 0 || inputTypes.Count == 0;
+        if (!needsPlan && mergedUniforms == null) return (bytes, null);
         if (definitions.GetValueOrDefault(entryId)?.OpCode != OpFunction)
             throw new InvalidOperationException("Missing geometry entry function.");
-        SpirvLiteral.EntryPointName(entry.Words, out int interfaceStart);
-        var interfaceIds = entry.Words[interfaceStart..].ToArray();
         var inputs = new Dictionary<uint, Input>();
         foreach (var decoration in decorations.OrderBy(d => d[3]))
         {
@@ -93,10 +118,8 @@ internal static class HlslGeometrySystemInputs
             var kind = (BuiltIn)decoration[3];
             if (inputs.ContainsKey(id) || inputs.Values.Any(i => i.Kind == kind))
                 throw new InvalidOperationException($"Multiple geometry Input BuiltIn {kind} decorations.");
-            if (!definitions.TryGetValue(id, out var variable) || variable.OpCode == OpDecorationGroup)
-                throw new InvalidOperationException($"Missing target or unsupported decoration group carrying BuiltIn {kind}.");
-            if (variable.OpCode != OpVariable || variable.WordCount != 4 || variable[3] != StorageClass.Input
-                || interfaceIds.Count(x => x == id) != 1)
+            var variable = definitions[id];
+            if (interfaceIds.Count(x => x == id) != 1)
                 throw new InvalidOperationException($"Geometry {kind} requires one uninitialized Input in the entry interface.");
             if (!definitions.TryGetValue(variable[1], out var ptr) || ptr.OpCode != OpTypePointer
                 || ptr.WordCount != 4 || ptr[2] != StorageClass.Input || ptr.Offset >= variable.Offset)
@@ -163,18 +186,14 @@ internal static class HlslGeometrySystemInputs
             }
         }
 
-        // Alias merging can leave retired uniform IDs in the 1.4+ interface.
-        // Only discard missing IDs proven to be uniforms before structuring.
-        if (interfaceIds.Any(id => !definitions.ContainsKey(id)))
-        {
-            if (beforeStructuring == null || module.Header[1] < 0x10400)
-                throw new InvalidOperationException("Undefined geometry interface ID.");
-            var uniforms = SpirvModule.Parse(beforeStructuring).Instructions
-                .Where(i => i.OpCode == OpVariable && i.WordCount >= 4 && i[3] == StorageClass.Uniform)
-                .Select(i => i[2]).ToHashSet();
-            interfaceIds = interfaceIds.Where(id => definitions.ContainsKey(id) || !uniforms.Contains(id)).ToArray();
-        }
-        var missing = GeometryVertexInput.Analyze(module, entryId, interfaceIds, definitions, inputs.Keys);
+        uint[] originalInterface = interfaceIds;
+        if (mergedUniforms != null && module.Header[1] >= 0x10400)
+            interfaceIds = RepairUniformInterface(module, mergedUniforms, interfaceIds, storage, referenced);
+        if (interfaceIds.Distinct().Count() != interfaceIds.Length || interfaceIds.Any(id => !storage.ContainsKey(id)))
+            throw new InvalidOperationException("Invalid geometry entry interface.");
+        Plan? plan = needsPlan ? new Plan(inputs.Values.ToArray(), invocations,
+            GeometryVertexInput.Analyze(module, entryId, inputTypes, definitions, inputs.Keys),
+            inputTypes.Count == inputs.Count) : null;
         OrderBufferArrays(module, definitions);
 
         // Share a pointer declaration for equal scalar types, before the first use.
@@ -197,7 +216,7 @@ internal static class HlslGeometrySystemInputs
         // earlier versions restrict OpEntryPoint's interface to Input/Output only.
         if (module.Header[1] < 0x10400)
             interfaceIds = interfaceIds.Where(id => !inputs.ContainsKey(id)).ToArray();
-        if (entry.WordCount != interfaceStart + interfaceIds.Length)
+        if (!originalInterface.AsSpan().SequenceEqual(interfaceIds))
         {
             uint[] newEntryWords = entry.Words[..interfaceStart].ToArray()
                 .Concat(interfaceIds)
@@ -218,37 +237,101 @@ internal static class HlslGeometrySystemInputs
 
         var names = inputs.Values.Select(i => new NamePatch(i.Id, i.SentinelName)).ToArray();
         byte[] rewritten = DebugNameInjector.Inject(module.ToBytes(), names, []);
-        return (rewritten, new Plan(inputs.Values.ToArray(), invocations, missing));
+        return (rewritten, plan);
     }
 
-    // Scalar-layout vectorization can retarget an early buffer struct to
-    // a later float4 array. Move just that dependency chain before its use.
+    private static uint[] RepairUniformInterface(SpirvModule module, IReadOnlyDictionary<uint, uint> merged,
+        uint[] ids, Dictionary<uint, uint> storage, HashSet<uint> referenced)
+    {
+        var result = ids.Where(id => !merged.ContainsKey(id)).ToList();
+        foreach (var (retired, survivor) in merged)
+        {
+            if (storage.ContainsKey(retired) || storage.GetValueOrDefault(survivor) != StorageClass.Uniform ||
+                module.Instructions.Any(i => ReferencesRetiredUniform(i, retired)))
+                throw new InvalidOperationException($"Invalid or still referenced geometry Uniform alias %{retired}.");
+            if (referenced.Contains(survivor) && !result.Contains(survivor))
+                result.Add(survivor);
+        }
+        return result.ToArray();
+    }
+
+    private static bool ReferencesRetiredUniform(SpirvInstruction i, uint id)
+    {
+        switch (i.OpCode)
+        {
+            case OpName or OpMemberName or OpDecorate or OpMemberDecorate or OpDecorateString or OpMemberDecorateString:
+                return i.WordCount >= 2 && i[1] == id;
+            case OpGroupMemberDecorate:
+                for (int slot = 2; slot < i.WordCount; slot += 2)
+                    if (i[slot] == id) return true;
+                return false;
+            case OpFunction: return false; // Function Control is a literal.
+            // A retired pointer cannot be the source of even a well-typed load.
+            default: return HasUnsupportedUse(i, id, 0);
+        }
+    }
+
+    // Emit each declaration at its first use. An array can already precede
+    // the struct while its length constant still follows both declarations.
     private static void OrderBufferArrays(SpirvModule module, Dictionary<uint, SpirvInstruction> definitions)
     {
-        foreach (var block in module.Instructions.Where(i => i.OpCode == OpTypeStruct).ToArray())
+        var ordered = new List<SpirvInstruction>(module.Instructions.Count);
+        var emitted = new HashSet<SpirvInstruction>();
+        var visiting = new HashSet<SpirvInstruction>();
+        // Function bodies cannot contain declarations that need sorting.
+        int end = module.Instructions.FindIndex(i => i.OpCode == OpFunction);
+        for (int index = 0; index < end; index++)
         {
-            foreach (uint member in block.Words[2..])
-                if (definitions.GetValueOrDefault(member)?.OpCode == OpTypeArray)
-                    MoveBefore(member, block);
+            var inst = module.Instructions[index];
+            if (inst.OpCode is OpTypeArray or OpTypeStruct or OpTypeVector or OpTypeMatrix or OpConstant or OpSpecConstant)
+                EmitType(inst);
+            else if (emitted.Add(inst))
+                ordered.Add(inst);
+        }
+        if (ordered.Count != end)
+            throw new InvalidOperationException("Buffer type dependency outside the declaration section.");
+        for (int index = 0; index < end; index++) module.Instructions[index] = ordered[index];
+
+        void Dependency(uint id)
+        {
+            if (!definitions.TryGetValue(id, out var dependency))
+                throw new InvalidOperationException($"Undefined buffer dependency %{id}.");
+            EmitType(dependency);
         }
 
-        void MoveBefore(uint id, SpirvInstruction block)
+        void EmitType(SpirvInstruction type)
         {
-            var type = definitions[id];
-            if (type.Offset < block.Offset || module.Instructions.IndexOf(type) < module.Instructions.IndexOf(block)) return;
-            module.Instructions.Remove(type);
+            if (emitted.Contains(type)) return;
+            if (!visiting.Add(type) || visiting.Count > 256)
+                throw new InvalidOperationException("Cyclic or excessively nested buffer type dependency.");
             switch (type.OpCode)
             {
-                case OpTypeArray:
-                    MoveBefore(type[2], block);
-                    MoveBefore(type[3], block);
+                case OpTypeStruct:
+                    foreach (uint member in type.Words[2..])
+                    {
+                        // Forward pointer declarations can legally break a recursive struct cycle.
+                        if (definitions.GetValueOrDefault(member)?.OpCode != OpTypePointer) Dependency(member);
+                    }
                     break;
-                case OpTypeVector: MoveBefore(type[2], block); break;
-                case OpConstant: MoveBefore(type[1], block); break;
-                case OpTypeFloat or OpTypeInt: break;
-                default: throw new InvalidOperationException("Unsupported forward buffer type dependency.");
+                case OpTypeArray when type.WordCount == 4:
+                    Dependency(type[2]);
+                    Dependency(type[3]);
+                    break;
+                case OpTypeVector or OpTypeMatrix when type.WordCount == 4:
+                    Dependency(type[2]);
+                    break;
+                case OpConstant or OpSpecConstant when type.WordCount >= 4:
+                    Dependency(type[1]);
+                    break;
+                case OpTypeFloat when type.WordCount is 3 or 4:
+                case OpTypeInt when type.WordCount == 4:
+                case OpTypeBool when type.WordCount == 2:
+                    break;
+                default: throw new InvalidOperationException("Malformed or unsupported forward buffer type dependency.");
             }
-            module.Instructions.Insert(module.Instructions.IndexOf(block), type);
+            visiting.Remove(type);
+            emitted.Add(type);
+            ordered.Add(type);
         }
     }
 
@@ -401,11 +484,6 @@ internal static class HlslGeometrySystemInputs
     public static string Restore(string source, Plan plan, byte[]? dxbc = null)
     {
         string mask = Mask(source);
-        if (plan.MissingVertices is { } missing)
-        {
-            source = missing.Restore(source, mask, dxbc);
-            mask = Mask(source);
-        }
         var entries = Regex.Matches(mask, @"\bvoid\s+main\s*\((?<params>[^(){};]*)\)\s*\{");
         if (entries.Count != 1 || !AtTopLevel(mask, entries[0].Index))
             throw new InvalidOperationException("Expected a single geometry void main entry point.");
@@ -458,24 +536,18 @@ internal static class HlslGeometrySystemInputs
             }
         }
         if (!hasMax) throw new InvalidOperationException("Missing geometry maxvertexcount.");
-        // The backend can reference the vertex type in geom_main as well as main.
-        var inputType = Regex.Match(mask, @"\bSPIRV_Cross_Input\b");
-        if (inputType.Success)
-        {
-            var structs = Regex.Matches(mask, @"\bstruct\s+SPIRV_Cross_Input\s*\{(?<fields>[^{}]*)\}\s*;");
-            if (structs.Count != 1 || structs[0].Index > inputType.Index || !AtTopLevel(mask, structs[0].Index)
-                || !Regex.IsMatch(structs[0].Groups["fields"].Value, @"[\w\]]\s*;"))
-                throw new InvalidOperationException("Expected one nonempty top-level definition of struct SPIRV_Cross_Input.");
-        }
+        GeometryVertexInput.ValidateParameters(mask, entry, plan.Topology, plan.Stripped);
+        string restored = GeometryVertexInput.Restore(source, mask, dxbc, plan.Inputs.Any(i => i.Primitive), plan.Stripped);
+        int shift = restored.Length - source.Length; // The definition always precedes main.
 
         string newline = source.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
         int body = entry.Index + entry.Length;
         string assignments = string.Concat(plan.Inputs.Select(i => $"{newline}    {i.SentinelName} = {i.Value};"));
         string arguments = string.Concat(plan.Inputs.Select(i => $", {i.ParameterType} {i.ParameterName} : {i.Semantic}"));
-        string updated = source.Insert(body, assignments).Insert(parameters.Index + parameters.Length, arguments);
+        string updated = restored.Insert(body + shift, assignments).Insert(parameters.Index + parameters.Length + shift, arguments);
         return !hasInstance && plan.Invocations is uint instances
             && (instances > 1 || plan.Inputs.Any(i => !i.Primitive))
-            ? updated.Insert(start, $"[instance({instances})]{newline}")
+            ? updated.Insert(start + shift, $"[instance({instances})]{newline}")
             : updated;
     }
 

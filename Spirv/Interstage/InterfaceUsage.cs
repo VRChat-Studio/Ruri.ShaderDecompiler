@@ -62,19 +62,25 @@ internal sealed class InterfaceUsage
         }
     }
 
-    public bool AppendMissing(SpirvInstruction entry, int interfaceStart)
+    public HashSet<uint> ReferencedVariables(uint entryId)
     {
         var pending = new Stack<uint>();
         var visited = new HashSet<uint>();
-        var missing = new HashSet<uint>();
-        pending.Push(entry[2]);
+        var referenced = new HashSet<uint>();
+        pending.Push(entryId);
         while (pending.TryPop(out uint functionId))
         {
             if (!visited.Add(functionId) || !_functions.TryGetValue(functionId, out var function)) continue;
-            missing.UnionWith(function.Variables);
+            referenced.UnionWith(function.Variables);
             foreach (uint callee in function.Calls) pending.Push(callee);
         }
 
+        return referenced;
+    }
+
+    public bool AppendMissing(SpirvInstruction entry, int interfaceStart)
+    {
+        var missing = ReferencedVariables(entry[2]);
         foreach (uint id in entry.Words[interfaceStart..]) missing.Remove(id);
         if (missing.Count == 0) return false;
 

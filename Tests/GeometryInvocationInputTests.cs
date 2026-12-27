@@ -1,6 +1,8 @@
 using System.Text.RegularExpressions;
 using Ruri.ShaderTools.Spirv.SymbolInjection;
 using Ruri.ShaderTools.Pipeline;
+using Ruri.ShaderTools.Pipeline.Frontend;
+using Ruri.ShaderTools.Spirv.ConstantBuffers;
 using Ruri.ShaderTools.Spirv;
 using Silk.NET.SPIRV;
 using Xunit;
@@ -209,6 +211,7 @@ public sealed class GeometryInvocationInputTests
         var ids = new List<uint> { 16 };
         if (includeInvocationBuiltIn) ids.Add(invocationId);
         if (vertexInput) ids.Add(14);
+        if (extraMemberBuiltIn) ids.Add(29);
         if (primitiveId) ids.Add(27);
         if (primitiveOutput) ids.Add(3);
         if (secondStage is ExecutionModel other)
@@ -253,7 +256,12 @@ public sealed class GeometryInvocationInputTests
         Op(OpTypePointer, 15, StorageClass.Output, 7);
         Op(OpConstant, 5, 19, 0);
         Op(OpConstant, 6, 20, 0);
-        if (extraMemberBuiltIn) Op(OpTypeStruct, 25, 5);
+        if (extraMemberBuiltIn)
+        {
+            Op(OpTypeStruct, 25, 5);
+            Op(OpTypePointer, 28, StorageClass.Input, 25);
+            Op(OpVariable, 28, 29, StorageClass.Input);
+        }
         if (vertexInput)
         {
             Op(OpConstant, 5, 9, 3);
@@ -406,6 +414,239 @@ public sealed class GeometryInvocationInputTests
         Assert.Contains("vrcr_gs_invocation_3_param : SV_GSInstanceID", result.SourceCode);
     }
 
+    private static void AddInterface(SpirvModule module, uint entryId, uint id)
+    {
+        var entry = module.Instructions.Single(i => i.OpCode == OpEntryPoint && i[2] == entryId);
+        entry.SetWords([MakeInstructionWord(OpEntryPoint, (ushort)(entry.WordCount + 1)), .. entry.Words[1..], id]);
+    }
+
+    [Theory]
+    [InlineData(50u)]
+    [InlineData(51u)]
+    [InlineData(60u)]
+    public void FragmentPrimitiveIdDoesNotAffectSelectedGeometry(uint model)
+    {
+        var module = SpirvModule.Parse(BuildGeometrySpirv(0x10300, 0, null, false, secondStage: ExecutionModel.Fragment));
+        AddInterface(module, 28, 27);
+        InsertBefore(module, OpTypeVoid, OpDecorate, 27, Decoration.BuiltIn, (uint)BuiltIn.PrimitiveId);
+        InsertBefore(module, OpTypeVoid, OpDecorate, 27, 14); // Flat
+        InsertBefore(module, OpFunction, OpVariable, 11, 27, StorageClass.Input);
+        var ops = module.Instructions;
+        ops.Insert(ops.FindLastIndex(i => i.OpCode == OpStore),
+            module.CreateInstruction(OpLoad, [MakeInstructionWord(OpLoad, 4), 5, 25, 27]));
+        var bytes = module.ToBytes();
+        Assert.Same(bytes, HlslGeometrySystemInputs.Lower(bytes, entryName: "gs").Spirv);
+        using var decompiler = new ShaderDecompiler();
+        var result = decompiler.Decompile(bytes, new DecompileOptions
+        {
+            ShaderModel = model, Symbols = new() { EntryPoint = "gs" },
+        });
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.Equal(PipelineStage.Geometry, result.Stage);
+        Assert.DoesNotContain("SV_PrimitiveID", result.SourceCode);
+    }
+
+    [Fact]
+    public void PrimitiveIdOutputBlockSurvivesInputLowering()
+    {
+        var module = SpirvModule.Parse(BuildGeometrySpirv(0x10400, 0, 2, primitiveId: true));
+        AddInterface(module, 4, 29);
+        InsertBefore(module, OpTypeVoid, OpDecorate, 25, Decoration.Block);
+        InsertBefore(module, OpTypeVoid, OpMemberDecorate, 25, 0, Decoration.BuiltIn, (uint)BuiltIn.PrimitiveId);
+        InsertBefore(module, OpFunction, OpTypeStruct, 25, 5);
+        InsertBefore(module, OpFunction, OpTypePointer, 28, StorageClass.Output, 25);
+        InsertBefore(module, OpFunction, OpVariable, 28, 29, StorageClass.Output);
+        var (bytes, plan) = HlslGeometrySystemInputs.Lower(module.ToBytes());
+        Assert.Equal(2, plan!.Inputs.Count);
+        var ops = SpirvModule.Parse(bytes).Instructions;
+        Assert.Single(ops, i => i.OpCode == OpMemberDecorate && i[1] == 25 && i[4] == (uint)BuiltIn.PrimitiveId);
+        Assert.Single(ops, i => i.OpCode == OpVariable && i[2] == 29 && i[3] == StorageClass.Output);
+        Assert.Single(ops, i => i.OpCode == OpTypePointer && i[2] == StorageClass.Private);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void UnusedInputOutsideEntryDoesNotChangeVertexProof(bool vertex)
+    {
+        var module = SpirvModule.Parse(BuildGeometrySpirv(0x10400, 0, 2, vertexInput: vertex));
+        InsertBefore(module, OpFunction, OpVariable, vertex ? 13u : 11u, 27, StorageClass.Input);
+        InsertBefore(module, OpTypeVoid, OpDecorate, 27, Decoration.Location, 1);
+        Assert.Equal(!vertex, HlslGeometrySystemInputs.Lower(module.ToBytes()).Plan!.Stripped);
+    }
+
+    [Theory]
+    [InlineData("storage")]
+    [InlineData("float")]
+    [InlineData("wide-high")]
+    [InlineData("wide-short")]
+    [InlineData("wide-valid")]
+    public void VertexArrayRequiresMatchingPointerAndIntegerLength(string scenario)
+    {
+        var module = SpirvModule.Parse(BuildGeometrySpirv(0x10400, 0, 2));
+        var length = module.Instructions.Single(i => i.OpCode == OpConstant && i[2] == 9);
+        if (scenario == "storage")
+            module.Instructions.Single(i => i.OpCode == OpVariable && i[2] == 14)[3] = StorageClass.Output;
+        else if (scenario == "float")
+            length[1] = 6;
+        else
+        {
+            InsertBefore(module, OpMemoryModel, OpCapability, (uint)Capability.Int64);
+            InsertBefore(module, OpConstant, OpTypeInt, 25, 64, 0);
+            length[1] = 25;
+            if (scenario != "wide-short")
+                length.SetWords([MakeInstructionWord(OpConstant, 5), 25, 9, 3, scenario == "wide-high" ? 1u : 0u]);
+        }
+        if (scenario == "wide-valid")
+            Assert.False(HlslGeometrySystemInputs.Lower(module.ToBytes()).Plan!.Stripped);
+        else
+            Assert.Throws<InvalidOperationException>(() => HlslGeometrySystemInputs.Lower(module.ToBytes()));
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void UniformInterfaceFollowsReachableMergedAccessChains(bool called, bool staleLoad)
+    {
+        var module = SpirvModule.Parse(BuildGeometrySpirv(0x10400, 0, 2));
+        module.Header[3] = 48;
+        AddInterface(module, 4, 39);
+        InsertBefore(module, OpTypeVoid, OpDecorate, 35, Decoration.ArrayStride, 16);
+        InsertBefore(module, OpTypeVoid, OpDecorate, 36, Decoration.Block);
+        InsertBefore(module, OpTypeVoid, OpMemberDecorate, 36, 0, Decoration.Offset, 0);
+        foreach (uint id in new uint[] { 38, 39 })
+        {
+            InsertBefore(module, OpTypeVoid, OpDecorate, id, Decoration.DescriptorSet, 0);
+            InsertBefore(module, OpTypeVoid, OpDecorate, id, Decoration.Binding, 0);
+        }
+        InsertBefore(module, OpFunction, OpTypeArray, 35, 7, 9);
+        InsertBefore(module, OpFunction, OpTypeStruct, 36, 35);
+        InsertBefore(module, OpFunction, OpTypePointer, 37, StorageClass.Uniform, 36);
+        InsertBefore(module, OpFunction, OpVariable, 37, 38, StorageClass.Uniform);
+        InsertBefore(module, OpFunction, OpVariable, 37, 39, StorageClass.Uniform);
+        InsertBefore(module, OpFunction, OpTypePointer, 40, StorageClass.Uniform, 7);
+        if (called) InsertBefore(module, OpEmitVertex, OpFunctionCall, 1, 46, 44);
+        void Append(ushort op, params uint[] operands) => module.Instructions.Add(
+            module.CreateInstruction(op, [MakeInstructionWord(op, (ushort)(operands.Length + 1)), .. operands]));
+        Append(OpFunction, 1, 44, 0, 2);
+        Append(OpLabel, 45);
+        Append(OpAccessChain, 40, 41, 39, 19, 19);
+        Append(OpLoad, 7, 42, 41);
+        if (staleLoad) Append(OpLoad, 36, 43, 39);
+        Append((ushort)Op.Return);
+        Append(OpFunctionEnd);
+
+        var structurer = new ConstantBufferStructurer();
+        var structured = structurer.Rewrite(module.ToBytes(), new());
+        var snapshot = structured.ToArray();
+        Assert.Equal(38u, structurer.MergedUniforms![39]);
+        if (staleLoad)
+        {
+            Assert.Contains("still referenced", Assert.Throws<InvalidOperationException>(
+                () => HlslGeometrySystemInputs.Lower(structured, structurer.MergedUniforms)).Message);
+            return;
+        }
+        var (bytes, _) = HlslGeometrySystemInputs.Lower(structured, structurer.MergedUniforms);
+        Assert.Equal(snapshot, structured);
+        var ops = SpirvModule.Parse(bytes).Instructions;
+        var entry = Assert.Single(ops, i => i.OpCode == OpEntryPoint);
+        SpirvLiteral.EntryPointName(entry.Words, out int start);
+        var ids = entry.Words[start..].ToArray();
+        Assert.DoesNotContain(39u, ids);
+        Assert.Equal(called ? 1 : 0, ids.Count(id => id == 38));
+        Assert.Single(ops, i => i.OpCode == OpAccessChain && i[3] == 38);
+        structurer.ResetRunState();
+        Assert.Null(structurer.MergedUniforms);
+    }
+
+    [Theory]
+    [InlineData("length")]
+    [InlineData("cycle")]
+    [InlineData("short-array")]
+    [InlineData("short-vector")]
+    [InlineData("undefined")]
+    public void ForwardArrayDependenciesAreCheckedBeforeEmission(string scenario)
+    {
+        var module = SpirvModule.Parse(BuildGeometrySpirv(0x10400, 0, 2));
+        if (scenario == "short-array") InsertBefore(module, OpFunction, OpTypeArray, 27, 7);
+        else InsertBefore(module, OpFunction, OpTypeArray, 27, scenario switch
+        {
+            "cycle" => 28u, "short-vector" => 30u, "undefined" => 31u, _ => 7u,
+        }, 29);
+        InsertBefore(module, OpFunction, OpTypeStruct, 28, 27);
+        InsertBefore(module, OpFunction, OpConstant, 5, 29, 8);
+        if (scenario == "short-vector") InsertBefore(module, OpFunction, OpTypeVector, 30);
+        if (scenario != "length")
+        {
+            Assert.Throws<InvalidOperationException>(() => HlslGeometrySystemInputs.Lower(module.ToBytes()));
+            return;
+        }
+        var ops = SpirvModule.Parse(HlslGeometrySystemInputs.Lower(module.ToBytes()).Spirv).Instructions;
+        int length = Assert.Single(ops, i => i.OpCode == OpConstant && i[2] == 29).Offset;
+        int array = Assert.Single(ops, i => i.OpCode == OpTypeArray && i[1] == 27).Offset;
+        int block = Assert.Single(ops, i => i.OpCode == OpTypeStruct && i[1] == 28).Offset;
+        Assert.True(length < array && array < block);
+    }
+
+    [Fact]
+    public void MixedSignedSystemInputsKeepDistinctPointerTypes()
+    {
+        var module = SpirvModule.Parse(BuildGeometrySpirv(0x10400, 0, 4, primitiveId: true));
+        InsertBefore(module, OpVariable, OpTypeInt, 25, 32, 1);
+        InsertBefore(module, OpVariable, OpTypePointer, 28, StorageClass.Input, 25);
+        module.Instructions.Single(i => i.OpCode == OpVariable && i[2] == 27)[1] = 28;
+        module.Instructions.Single(i => i.OpCode == OpLoad && i[3] == 27)[1] = 25;
+        var (bytes, plan) = HlslGeometrySystemInputs.Lower(module.ToBytes());
+        var ops = SpirvModule.Parse(bytes).Instructions;
+        foreach (var (id, type) in new[] { (12u, 5u), (27u, 25u) })
+        {
+            var variable = Assert.Single(ops, i => i.OpCode == OpVariable && i[2] == id);
+            var pointer = Assert.Single(ops, i => i.OpCode == OpTypePointer && i[1] == variable[1]);
+            Assert.Equal(StorageClass.Private, pointer[2]);
+            Assert.Equal(type, pointer[3]);
+            Assert.True(pointer.Offset < variable.Offset);
+        }
+        string source = HlslGeometrySystemInputs.Restore("static int vrcr_gs_primitive_27;\n" + Source, plan!);
+        Assert.Contains("vrcr_gs_primitive_27 = asint(_ruri_geometry_primitive_id);", source);
+        Assert.Contains("vrcr_gs_invocation_12 = vrcr_gs_invocation_12_param;", source);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OnlyExclusiveUnsignedFloatWideningIsRemoved(bool wideMath)
+    {
+        var module = SpirvModule.Parse(BuildGeometrySpirv(0x10400, 0, 2));
+        InsertBefore(module, OpMemoryModel, OpCapability, (uint)Capability.Int64);
+        InsertBefore(module, OpFunction, OpTypeInt, 25, 64, 0);
+        var convert = module.Instructions.Single(i => i.OpCode == (ushort)Op.ConvertUToF);
+        InsertBefore(module, (ushort)Op.ConvertUToF, (ushort)Op.UConvert, 25, 27, 21);
+        convert[3] = 27;
+        if (wideMath) InsertBefore(module, OpEmitVertex, OpIAdd, 25, 28, 27, 27);
+        var bytes = module.ToBytes();
+        var snapshot = bytes.ToArray();
+        var lowered = LegacyDx11UnsignedFloatLowering.Apply(bytes);
+        Assert.Equal(snapshot, bytes);
+        if (wideMath) Assert.Equal(snapshot, lowered);
+        var ops = SpirvModule.Parse(lowered).Instructions;
+        Assert.Equal(wideMath ? 27u : 21u, Assert.Single(ops, i => i.OpCode == (ushort)Op.ConvertUToF)[3]);
+        Assert.Equal(wideMath, ops.Any(i => i.OpCode == (ushort)Op.UConvert));
+    }
+
+    [Fact]
+    public void EmptyGeometryWithNeitherSystemValueStillRestoresThePrimitive()
+    {
+        byte[] input = BuildGeometrySpirv(0x10400, 0, null, false, vertexInput: false);
+        using var decompiler = new ShaderDecompiler();
+        var result = decompiler.Decompile(input, new DecompileOptions { KeepIntermediates = true });
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.Contains("float4 _ruri_geometry_unused : TEXCOORD0;", result.SourceCode);
+        Assert.DoesNotContain("SV_GSInstanceID", result.SourceCode);
+        Assert.DoesNotContain("SV_PrimitiveID", result.SourceCode);
+        Assert.Equal(input, result.FinalSpirv);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -452,7 +693,10 @@ public sealed class GeometryInvocationInputTests
         if (problem == "missing")
             module.Instructions.RemoveAll(i => i.OpCode == OpExecutionMode && i[2] == (uint)ExecutionMode.Triangles);
         else if (problem == "unknown")
+        {
             InsertBefore(module, OpFunction, OpVariable, 11, 27, StorageClass.Input);
+            InsertBefore(module, OpEmitVertex, OpLoad, 5, 28, 27);
+        }
         else
             InsertBefore(module, OpDecorate, OpExecutionMode, 4,
                 (uint)(problem == "duplicate" ? ExecutionMode.Triangles : ExecutionMode.InputLines));
@@ -462,7 +706,7 @@ public sealed class GeometryInvocationInputTests
     [Fact]
     public void StrippedDxbcRequiresUnusedSignatureAndRestoresItsType()
     {
-        var plan = Invocation with { MissingVertices = new("triangle", 3) };
+        var plan = Invocation with { Stripped = true };
         string source = Source.Replace("float4 v : TEXCOORD0;", "");
         byte[] dxbc = InstancedGeometryDxbc.ToArray();
         Assert.Throws<InvalidOperationException>(() => HlslGeometrySystemInputs.Restore(source, plan, dxbc));
@@ -478,12 +722,139 @@ public sealed class GeometryInvocationInputTests
     [Fact]
     public void MissingInputPlanCannotHideVertexReadsOrMalformedDeclarations()
     {
-        var plan = Invocation with { MissingVertices = new("triangle", 3) };
+        var plan = Invocation with { Stripped = true };
         string source = Source.Replace("struct SPIRV_Cross_Input { float4 v : TEXCOORD0; };", "");
         Assert.Throws<InvalidOperationException>(() => HlslGeometrySystemInputs.Restore(
             source.Replace(" stream)", " stream) { float4 p = stage_input[0].v; } void other()"), plan));
         Assert.Throws<InvalidOperationException>(() => HlslGeometrySystemInputs.Restore(
             "struct SPIRV_Cross_Input;\n" + source, plan));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MainDefinitionMustReceiveThePrimitiveEvenWithMatchingPrototype(bool stripped)
+    {
+        string source = Source.Replace("triangle SPIRV_Cross_Input stage_input[3], ", "");
+        if (stripped) source = source.Replace("float4 v : TEXCOORD0;", "");
+        string prototype = "void main(triangle SPIRV_Cross_Input stage_input[3]);\n";
+        foreach (var text in new[] { source, prototype + source })
+            Assert.Contains("SPIRV_Cross_Input", Assert.Throws<InvalidOperationException>(
+                () => HlslGeometrySystemInputs.Restore(text, Invocation with { Stripped = stripped })).Message);
+    }
+
+    [Theory]
+    [InlineData("triangle", 3, "", "stage_input, stream", true)]
+    [InlineData("", 3, "", "stage_input, stream", true)]
+    [InlineData("line", 3, "", "stage_input, stream", false)]
+    [InlineData("triangle", 2, "", "stage_input, stream", false)]
+    [InlineData("triangle", 3, "float4 v = vertices[0].v;", "stage_input, stream", false)]
+    [InlineData("triangle", 3, "float4 v = (vertices[0]).v;", "stage_input, stream", false)]
+    [InlineData("triangle", 3, "", "other, stream", false)]
+    [InlineData("triangle", 3, "", "stage_input", false)]
+    public void StrippedHelperMustAcceptOnlyForwardedUnreadVertices(string mode, int count, string read, string args, bool valid)
+    {
+        string helper = $"void geom_main({mode} SPIRV_Cross_Input vertices[{count}], inout TriangleStream<SPIRV_Cross_Output> sink) {{ {read} }}\n";
+        string source = Source.Replace("struct SPIRV_Cross_Input { float4 v : TEXCOORD0; };", "")
+            .Replace("[maxvertexcount", helper + "[maxvertexcount")
+            .Replace(" stream)", $" stream) {{ geom_main({args}); }} void other()");
+        string Restore() => HlslGeometrySystemInputs.Restore(source, Invocation with { Stripped = true });
+        if (!valid) Assert.Throws<InvalidOperationException>(Restore);
+        else
+        {
+            var text = Restore();
+            Assert.Contains(helper, text);
+            Assert.Contains("geom_main(stage_input, stream);", text);
+            Assert.StartsWith("struct SPIRV_Cross_Input", text);
+        }
+    }
+
+    private static byte[] Signature(params DxbcSignatureElement[] fields)
+    {
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream);
+        writer.Write("DXBC"u8);
+        writer.Write(new byte[16]);
+        writer.Write(1);
+        writer.Write(0);
+        writer.Write(1);
+        writer.Write(36);
+        writer.Write("ISG1"u8);
+        writer.Write(0);
+        writer.Write(fields.Length);
+        writer.Write(8);
+        int name = 8 + fields.Length * 32;
+        foreach (var field in fields)
+        {
+            writer.Write(field.Stream);
+            writer.Write(name);
+            writer.Write(field.SemanticIndex);
+            writer.Write(field.SystemValue);
+            writer.Write(field.ComponentType);
+            writer.Write(field.Register);
+            writer.Write(field.Mask);
+            writer.Write(field.UsedMask);
+            writer.Write((ushort)0);
+            writer.Write(field.MinPrecision);
+            name += field.SemanticName.Length + 1;
+        }
+        foreach (var field in fields) writer.Write(System.Text.Encoding.ASCII.GetBytes(field.SemanticName + "\0"));
+        stream.Position = 24;
+        writer.Write((int)stream.Length);
+        stream.Position = 40;
+        writer.Write((int)stream.Length - 44);
+        return stream.ToArray();
+    }
+
+    [Fact]
+    public void StrippedSignatureChecksPrimitiveAndPositionMetadata()
+    {
+        var primitive = new DxbcSignatureElement("SV_PrimitiveID", 0, 7, 1, uint.MaxValue, 1, 1);
+        var position = new DxbcSignatureElement("SV_Position", 0, 1, 3, 0, 15, 0);
+        var plan = new HlslGeometrySystemInputs.Plan([new(BuiltIn.PrimitiveId, 27, "uint")], 1, new("triangle", 3), true);
+        string source = Source.Replace("float4 v : TEXCOORD0;", "").Replace("vrcr_gs_invocation_12", "vrcr_gs_primitive_27");
+        string Restore(params DxbcSignatureElement[] fields) => HlslGeometrySystemInputs.Restore(source, plan, Signature(fields));
+        Assert.Contains("float4 _ruri_geometry_unused : SV_Position;", Restore(position, primitive));
+        Assert.Throws<InvalidOperationException>(() => Restore(primitive, primitive));
+        Assert.Throws<InvalidOperationException>(() => HlslGeometrySystemInputs.Restore(
+            Source.Replace("float4 v : TEXCOORD0;", ""), Invocation with { Stripped = true }, Signature(primitive)));
+        foreach (var bad in new[] {
+            primitive with { Mask = 2 }, primitive with { ComponentType = 3 }, primitive with { Register = 1 },
+            primitive with { SemanticIndex = 1 }, primitive with { Stream = 1 }, primitive with { UsedMask = 2 },
+            primitive with { MinPrecision = 1 }, primitive with { SemanticName = "TEXCOORD" },
+            position with { SemanticIndex = 1 }, position with { SemanticName = "TEXCOORD" },
+            position with { ComponentType = 1 }, position with { Mask = 7 }, position with { SystemValue = 0 },
+        }) Assert.Throws<InvalidOperationException>(() => Restore(bad));
+    }
+
+    [Fact]
+    public void NoInputSignatureUsesFallbackEvenWithOtherChunks()
+    {
+        var dxbc = Signature(new DxbcSignatureElement("TEXCOORD", 0, 0, 1, 4, 1, 1));
+        "OSG1"u8.CopyTo(dxbc.AsSpan(36));
+        var text = HlslGeometrySystemInputs.Restore(Source.Replace("float4 v : TEXCOORD0;", ""),
+            Invocation with { Stripped = true }, dxbc);
+        Assert.Contains("float4 _ruri_geometry_unused : TEXCOORD0;", text);
+        Assert.DoesNotContain("TEXCOORD16", text);
+    }
+
+    [Fact]
+    public void PackedFieldsReserveOnlyGeneratedNames()
+    {
+        var first = new DxbcSignatureElement("TEXCOORD", 0, 0, 3, 0, 3, 0);
+        var second = new DxbcSignatureElement("COLOR", 0, 0, 2, 0, 12, 0);
+        string source = Source.Replace("float4 v : TEXCOORD0;", "");
+        string Restore(string name, params DxbcSignatureElement[] fields) => HlslGeometrySystemInputs.Restore(
+            $"static int {name};\n" + source, Invocation with { Stripped = true }, Signature(fields));
+        var text = Restore("_ruri_geometry_unusedColor", first, second);
+        Assert.Contains("float2 _ruri_geometry_unused : TEXCOORD0;", text);
+        Assert.Contains("int2 _ruri_geometry_unused_2 : TEXCOORD2;", text);
+        Assert.Contains("float4 _ruri_geometry_unused : TEXCOORD0;", Restore("_ruri_geometry_unused_2"));
+        Assert.Throws<InvalidOperationException>(() => Restore("_ruri_geometry_unused", first, second));
+        Assert.Throws<InvalidOperationException>(() => Restore("_ruri_geometry_unused_2", first, second));
+        Assert.Throws<InvalidOperationException>(() => Restore("other", first, second with { Mask = 6 }));
+        Assert.Throws<InvalidOperationException>(() => Restore("other", first with { Mask = 5 }));
+        Assert.Throws<InvalidOperationException>(() => Restore("other", first with { Register = 32 }));
     }
 
     [Fact]
@@ -496,7 +867,10 @@ public sealed class GeometryInvocationInputTests
         var (lowered, _) = HlslGeometrySystemInputs.Lower(bytes);
         Assert.Equal(original, bytes);
         var ops = SpirvModule.Parse(lowered).Instructions;
-        Assert.True(ops.FindIndex(i => i.OpCode == OpTypeArray) < ops.FindIndex(i => i.OpCode == OpTypeStruct));
+        int array = ops.FindIndex(i => i.OpCode == OpTypeArray && i[1] == 10);
+        int block = ops.FindIndex(i => i.OpCode == OpTypeStruct && i[1] == 27);
+        Assert.True(array >= 0 && block >= 0 && array < block);
+        Assert.True(Assert.Single(ops, i => i.OpCode == OpConstant && i[2] == 9).Offset < ops[array].Offset);
     }
 
     [Fact]
@@ -790,7 +1164,7 @@ public sealed class GeometryInvocationInputTests
     }
 
     private static readonly HlslGeometrySystemInputs.Plan Invocation =
-        new([new(BuiltIn.InvocationId, 12, "uint")], 4);
+        new([new(BuiltIn.InvocationId, 12, "uint")], 4, new("triangle", 3));
 
     private const string Source = """
         static uint vrcr_gs_invocation_12 = 0u;

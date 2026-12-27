@@ -71,6 +71,8 @@ internal sealed class StructuringContext
     public Dictionary<uint, SpirvInstruction> ProcessedBitcasts { get; set; } = new();
 
     // --- outputs ------------------------------------------------------------
+    public Dictionary<uint, uint>? MergedUniforms { get; set; }
+
     /// <summary>
     /// <c>(set, binding)</c> → resolved buffer name. Consumed by symbol
     /// injection so a binding gets its friendly name even when its rewrite was
