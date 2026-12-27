@@ -685,6 +685,40 @@ public sealed class StereoBufferTests
     }
 
     [Fact]
+    public void TrailingMatrixWithTrimmedUnusedRowPreservesEngineMemberNames()
+    {
+        // UnityPerDraw in lit vertex shaders reads c0..c3 (unity_ObjectToWorld)
+        // and only rows 0..2 of unity_WorldToObject (c4..c6) for normal transform,
+        // so FXC declares dcl_constantbuffer cb[7] (112 bytes) even though
+        // unity_WorldToObject is a 4x4 matrix ending at byte 128.
+        var symbols = new SerializedProgramData
+        {
+            BufferBindingParameters = [new("UnityPerDraw", 0)],
+            ConstantBufferParameters =
+            [
+                new(
+                    "UnityPerDraw",
+                    [
+                        new("unity_ObjectToWorld", ShaderParamType.Float, 0, 1, 4, 4),
+                        new("unity_WorldToObject", ShaderParamType.Float, 64, 1, 4, 4),
+                    ],
+                    [],
+                    [],
+                    336),
+            ],
+        };
+        var bytes = FlatVertex(slot: 6);
+        var module = SpirvModule.Parse(bytes);
+        var arrayLenConst = module.Instructions.Single(i => i.OpCode == OpConstant && i[2] == 7u);
+        arrayLenConst[3] = 7u;
+        var result = Emit(module.ToBytes(), symbols);
+        Assert.Contains("cbuffer UnityPerDraw : register(b0)", result.SourceCode);
+        Assert.Contains("unity_ObjectToWorld : packoffset(c0);", result.SourceCode);
+        Assert.Contains("unity_WorldToObject : packoffset(c4);", result.SourceCode);
+        Assert.DoesNotContain("unity_ObjectToWorld_unity_WorldToObject", result.SourceCode);
+    }
+
+    [Fact]
     public void FlexibleStructIndexStillHasToFitTheBackingBuffer()
     {
         var symbols = Vectors("Instances", 32);

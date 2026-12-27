@@ -92,6 +92,7 @@ internal static class BlockLayoutStage
         long flatBytes = block.ArrayLength * 16L;
         return block.ArrayStride == 16 && layout.Members.Count > 0
             && layout.Members.All(member => member.IsSynthesized
-                || member.ByteOffset >= 0 && (long)member.ByteOffset + member.SpanBytes <= flatBytes);
+                || (member.ByteOffset >= 0 && member.ByteOffset < flatBytes
+                    && (long)member.ByteOffset + member.SpanBytes <= BlockLayoutBuilder.MaxCBufferBytes));
     }
 }

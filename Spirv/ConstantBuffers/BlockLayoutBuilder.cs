@@ -15,6 +15,14 @@ namespace Ruri.ShaderTools.Spirv.ConstantBuffers;
 /// </summary>
 internal static class BlockLayoutBuilder
 {
+    // D3D11 constant buffers are bounded at 4096 float4 registers (64 KiB).
+    // FXC frequently trims unread trailing rows of the final member from
+    // dcl_constantbuffer cb[N] (e.g. UnityPerDraw cb[7] reading rows 0..2 of
+    // unity_WorldToObject at c4..c6). A member starting within the flat array
+    // may declare its full authored type up to this hardware ceiling without
+    // losing its engine-bound member name.
+    internal const long MaxCBufferBytes = 4096L * 16L;
+
     public static BlockLayout? Build(FlatBlockView block)
     {
         ConstantBufferParameter symbol = block.Symbol;
@@ -60,7 +68,7 @@ internal static class BlockLayoutBuilder
         // The stage checks the candidate size against actual reads before
         // materialising the tail and its type/index constants.
         long byteEndLong = members.Count == 0 ? 0 : members.Max(static m => m.ByteOffset + m.SpanBytes);
-        if (byteEndLong > byteCeiling) return null;
+        if (byteEndLong > MaxCBufferBytes) return null;
         return new BlockLayout
         {
             Members = members,
@@ -109,7 +117,7 @@ internal static class BlockLayoutBuilder
         // struct-relative here so the access translator can reason about a struct
         // element independently of where the struct sits.
         var children = new List<BlockMemberLayout>();
-        long structEnd = Math.Min(byteCeiling, (long)symbol.Index + Math.Max(symbol.StructSize, 0));
+        long structEnd = Math.Min(MaxCBufferBytes, (long)symbol.Index + Math.Max(symbol.StructSize, 0));
 
         foreach (NumericShaderParameter child in symbol.AllNumericMembers.OrderBy(static p => p.Index))
         {
@@ -119,7 +127,7 @@ internal static class BlockLayoutBuilder
             }
 
             MemberShape? childShape = TryCreateShape(child);
-            if (childShape is null || child.Index + childShape.DeclaredByteSize > byteCeiling)
+            if (childShape is null || child.Index + childShape.DeclaredByteSize > MaxCBufferBytes)
             {
                 // A child we cannot type means we cannot type the struct — a
                 // partially-typed struct would silently mis-address every member
@@ -156,7 +164,7 @@ internal static class BlockLayoutBuilder
         LayoutGapFiller.FillInteriorGaps(children);
 
         long elementSize = children.Max(static c => c.ByteOffset + c.SpanBytes);
-        if (elementSize > byteCeiling) return null;
+        if (elementSize > MaxCBufferBytes) return null;
         int arrayLength = Math.Max(symbol.ArraySize, 1);
 
         var shape = new MemberShape
