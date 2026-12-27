@@ -26,19 +26,6 @@ internal readonly record struct MemberNamePatch(uint StructTypeId, uint MemberIn
 /// </summary>
 internal static class DebugNameInjector
 {
-    /// <summary>
-    /// The contiguous <c>OpSource..OpExtension</c> block — source, name, string,
-    /// line and extension declarations. The insertion scan walks forward while it
-    /// sees these and stops at the first decoration or type declaration, so
-    /// injected names land at the END of the debug block: where an emitter
-    /// expects them, and without splitting the type block.
-    ///
-    /// Opcodes outside the range but before the stop (capability, ext-inst
-    /// import, memory model, entry point, execution mode) neither extend the
-    /// block nor end the scan — they are simply stepped over.
-    /// </summary>
-    private static bool IsDebugBlockOpCode(ushort opCode) => opCode >= SpvOpCode.OpSource && opCode <= SpvOpCode.OpExtension;
-
     public static byte[] Inject(
         byte[] spirv,
         IReadOnlyList<NamePatch> names,
@@ -65,7 +52,7 @@ internal static class DebugNameInjector
             injected.Add(SpirvDebugNames.CreateMemberName(module, patch.StructTypeId, patch.MemberIndex, patch.Name));
         }
 
-        module.Instructions.InsertRange(FindInsertionIndex(module), injected);
+        module.InsertDebugNames(injected);
         return module.ToBytes();
     }
 
@@ -92,29 +79,5 @@ internal static class DebugNameInjector
             SpvOpCode.OpMemberName => instruction.WordCount >= 3 && replacedMembers.Contains((instruction[1], instruction[2])),
             _ => false,
         });
-    }
-
-    private static int FindInsertionIndex(SpirvModule module)
-    {
-        List<SpirvInstruction> instructions = module.Instructions;
-        int end = 0;
-
-        for (int i = 0; i < instructions.Count; i++)
-        {
-            ushort opCode = instructions[i].OpCode;
-
-            if (IsDebugBlockOpCode(opCode))
-            {
-                end = i + 1;
-                continue;
-            }
-
-            if (opCode == SpvOpCode.OpDecorate || opCode >= SpvOpCode.OpTypeVoid)
-            {
-                break;
-            }
-        }
-
-        return end;
     }
 }

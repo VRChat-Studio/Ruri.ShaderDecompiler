@@ -363,7 +363,7 @@ internal sealed class DecompilePipeline
     {
         spirv = HlslStructTypeNaming.Disambiguate(spirv, plan.FlattenedBlocks);
         string? source;
-        if (plan.Language == EmitLanguage.Hlsl)
+        if (plan.Language == EmitLanguage.Hlsl && plan.EntryPoint.Stage == PipelineStage.Geometry)
         {
             byte[] emitSpirv = spirv;
             uint? positionInputLocation = null;
