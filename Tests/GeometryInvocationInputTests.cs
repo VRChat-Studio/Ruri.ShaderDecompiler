@@ -114,7 +114,15 @@ public sealed class GeometryInvocationInputTests
         Assert.NotNull(location);
         Assert.DoesNotContain($"TEXCOORD{location};", input.Groups[1].Value);
         AssertTemporaryLayout(position);
-        ValidateIfAvailable(HlslGeometrySystemInputs.Lower(position, positionLowered: true).Spirv, "vulkan1.3");
+        var temporary = HlslGeometrySystemInputs.Lower(position, positionLowered: true).Spirv;
+        var emitted = SpirvModule.Parse(temporary).Instructions;
+        var output = Assert.Single(ops, i => i.OpCode == OpVariable && i[3] == StorageClass.Output &&
+            ops.Any(d => d.OpCode == OpDecorate && d[1] == i[2] && d[2] == Decoration.BuiltIn && d[3] == (uint)BuiltIn.Position));
+        var positionDecoration = Assert.Single(emitted, i => i.OpCode == OpDecorate &&
+            i[2] == Decoration.BuiltIn && i[3] == (uint)BuiltIn.Position);
+        Assert.Equal(output[2], positionDecoration[1]);
+        ValidateIfAvailable(temporary, "vulkan1.3");
+        CompileGeometryIfAvailable(source);
         Assert.Matches(@"uint vrcr_gs_invocation_\d+_param : SV_GSInstanceID", source);
     }
 
@@ -149,14 +157,15 @@ public sealed class GeometryInvocationInputTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void PositionLocationFollowsAllMatrixColumns(bool member)
+    [InlineData(false, 50u)]
+    [InlineData(false, 51u)]
+    [InlineData(false, 60u)]
+    [InlineData(true, 50u)]
+    [InlineData(true, 51u)]
+    [InlineData(true, 60u)]
+    public void PositionLocationFollowsAllMatrixColumns(bool member, uint model)
     {
-        var module = SpirvModule.Parse(BuildGeometrySpirv(0x10300, 0, null, false));
-        var location = module.Instructions.Single(i => i.OpCode == OpDecorate && i[1] == 14);
-        location[2] = Decoration.BuiltIn;
-        location[3] = (uint)BuiltIn.Position;
+        var module = PositionModule();
         AddInterface(module, 4, 29);
         // Three vertices, each consuming two locations from a float4x2 matrix.
         if (member)
@@ -178,30 +187,204 @@ public sealed class GeometryInvocationInputTests
         Assert.Contains(SpirvModule.Parse(lowered).Instructions, i =>
             i.OpCode == OpDecorate && i[1] == 14 && i[2] == Decoration.Location && i[3] == 6);
         ValidateIfAvailable(lowered, "vulkan1.1");
+        using var decompiler = new ShaderDecompiler();
+        var result = decompiler.Decompile(bytes, new DecompileOptions { ShaderModel = model, KeepIntermediates = true });
+        Assert.True(result.Success, result.ErrorMessage);
+        var (position, slot) = LegacyDx11GeometryPositionInput.Lower(result.FinalSpirv!);
+        Assert.Equal(member ? 6u : 18u, slot);
+        if (member)
+            for (int i = 0; i < 3; i++)
+                Assert.Contains($"_29[{i}]._m0 = stage_input[{i}]._27__m0;", result.SourceCode);
+        ValidateIfAvailable(HlslGeometrySystemInputs.Lower(position, positionLowered: true).Spirv, "vulkan1.1");
+        CompileGeometryIfAvailable(result.SourceCode!);
+    }
+
+    private static SpirvModule PositionModule(uint? invocations = null)
+    {
+        var module = SpirvModule.Parse(BuildGeometrySpirv(0x10300, 0, invocations, false));
+        var location = module.Instructions.Single(i => i.OpCode == OpDecorate && i[1] == 14);
+        location[2] = Decoration.BuiltIn;
+        location[3] = (uint)BuiltIn.Position;
+        return module;
+    }
+
+    [Theory]
+    [InlineData("output")]
+    [InlineData("input")]
+    [InlineData("member")]
+    [InlineData("location")]
+    public void PositionGroupsRespectInputTargets(string mode)
+    {
+        var module = PositionModule();
+        InsertBefore(module, OpTypeVoid, OpDecorationGroup, 25);
+        if (mode is "input" or "member")
+        {
+            module.Instructions.RemoveAll(i => i.OpCode == OpDecorate && i[1] == 14);
+            InsertBefore(module, OpTypeVoid, OpDecorate, 25, Decoration.BuiltIn, (uint)BuiltIn.Position);
+        }
+        else InsertBefore(module, OpTypeVoid, OpDecorate, 25, Decoration.Location, 2);
+        if (mode == "member")
+        {
+            InsertBefore(module, OpTypeVoid, OpGroupMemberDecorate, 25, 27, 0);
+            InsertBefore(module, OpTypeArray, OpTypeStruct, 27, 7);
+            module.Instructions.Single(i => i.OpCode == OpTypeArray)[2] = 27;
+        }
+        else if (mode == "output")
+        {
+            AddInterface(module, 4, 27);
+            InsertBefore(module, OpFunction, OpVariable, 15, 27, StorageClass.Output);
+            InsertBefore(module, OpTypeVoid, OpGroupDecorate, 25, 27);
+            var (bytes, slot) = LegacyDx11GeometryPositionInput.Lower(module.ToBytes());
+            Assert.Equal(0u, slot);
+            ValidateIfAvailable(bytes, "vulkan1.1");
+            return;
+        }
+        else InsertBefore(module, OpTypeVoid, OpGroupDecorate, 25, 14);
+        Assert.Contains("grouped", Assert.Throws<InvalidOperationException>(
+            () => LegacyDx11GeometryPositionInput.Lower(module.ToBytes())).Message);
+    }
+
+    [Fact]
+    public void PositionRestorationOnlyReplacesTheInputSemanticToken()
+    {
+        const string source = """
+            /* struct SPIRV_Cross_Input { float4 f : TEXCOORD0; }; */
+              struct  SPIRV_Cross_Input
+            {
+                // : TEXCOORD0;
+                float4 SV_Position : /* }; */
+                    tExCoOrD0 ;
+            } ;
+            struct SPIRV_Cross_Output { float4 p : TEXCOORD0; };
+            """;
+        Assert.Equal(source.Replace("tExCoOrD0", "SV_Position"), LegacyDx11GeometryPositionInput.RestoreSemantic(source, 0));
+    }
+
+    [Theory]
+    [InlineData("SV_Position")]
+    [InlineData("SV_POSITION0")]
+    [InlineData("texcoord0")]
+    public void PositionRejectsConflictingSemantics(string semantic)
+    {
+        string source = $"struct SPIRV_Cross_Input {{ float4 x : TEXCOORD0; float4 y : {semantic}; }};";
+        Assert.Throws<InvalidOperationException>(() => LegacyDx11GeometryPositionInput.RestoreSemantic(source, 0));
+    }
+
+    [Theory]
+    [InlineData("length")]
+    [InlineData("float")]
+    [InlineData("inner")]
+    [InlineData("cycle")]
+    [InlineData("dag")]
+    [InlineData("overlap")]
+    public void PositionValidatesTopologyAndNestedTypes(string scenario)
+    {
+        var module = PositionModule();
+        var length = module.Instructions.Single(i => i.OpCode == OpConstant && i[2] == 9);
+        if (scenario == "length") length[3] = 2;
+        else if (scenario == "float") length[1] = 6;
+        else
+        {
+            uint type = 7;
+            if (scenario == "dag")
+            {
+                for (int i = 0; i < 30; i++)
+                {
+                    uint parent = module.AllocateId();
+                    InsertBefore(module, OpFunction, OpTypeStruct, parent, type, type);
+                    type = parent;
+                }
+            }
+            if (scenario == "inner")
+            {
+                InsertBefore(module, OpFunction, OpConstant, 6, 26, 3);
+                InsertBefore(module, OpFunction, OpTypeArray, 25, 7, 26);
+                type = 25;
+            }
+            if (scenario == "cycle")
+            {
+                InsertBefore(module, OpFunction, OpTypeStruct, 25, 25);
+                type = 25;
+            }
+            InsertBefore(module, OpFunction, OpTypeArray, 27, type, 9);
+            InsertBefore(module, OpFunction, OpTypePointer, 28, StorageClass.Input, 27);
+            InsertBefore(module, OpFunction, OpVariable, 28, 29, StorageClass.Input);
+            AddInterface(module, 4, 29);
+            InsertBefore(module, OpTypeVoid, OpDecorate, 29, Decoration.Location, 1);
+            if (scenario == "overlap")
+            {
+                AddInterface(module, 4, 30);
+                InsertBefore(module, OpFunction, OpVariable, 13, 30, StorageClass.Input);
+                InsertBefore(module, OpTypeVoid, OpDecorate, 30, Decoration.Location, 1);
+            }
+        }
+        if (scenario == "dag")
+            Assert.Equal((1u << 30) + 1, LegacyDx11GeometryPositionInput.Lower(module.ToBytes()).SentinelLocation);
+        else Assert.Throws<InvalidOperationException>(() => LegacyDx11GeometryPositionInput.Lower(module.ToBytes()));
+    }
+
+    [Theory]
+    [InlineData(50u)]
+    [InlineData(51u)]
+    [InlineData(60u)]
+    public void PositionOnlyRetainsInvocations(uint model)
+    {
+        var bytes = PositionModule(4).ToBytes();
+        using var decompiler = new ShaderDecompiler();
+        var result = decompiler.Decompile(bytes, new DecompileOptions { ShaderModel = model });
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.Single(Regex.Matches(result.SourceCode!, @"\[instance\(4\)\]"));
+        Assert.DoesNotContain("SV_GSInstanceID", result.SourceCode);
+        CompileGeometryIfAvailable(result.SourceCode!);
     }
 
     [Fact]
     public void PositionWithoutSystemParametersCleansOnlyGlobalNops()
     {
-        var module = SpirvModule.Parse(BuildGeometrySpirv(0x10300, 0, null, false));
-        var location = module.Instructions.Single(i => i.OpCode == OpDecorate && i[1] == 14);
-        location[2] = Decoration.BuiltIn;
-        location[3] = (uint)BuiltIn.Position;
+        var module = PositionModule();
         InsertBefore(module, OpTypeVoid, OpNop);
         InsertBefore(module, OpEmitVertex, OpNop);
         var (position, sentinel) = LegacyDx11GeometryPositionInput.Lower(module.ToBytes());
         Assert.Equal(0u, sentinel);
         var (emission, plan) = HlslGeometrySystemInputs.Lower(position, positionLowered: true);
         Assert.Null(plan);
-        Assert.Single(SpirvModule.Parse(emission).Instructions, i => i.OpCode == OpNop);
+        var ops = SpirvModule.Parse(emission).Instructions;
+        int nop = ops.IndexOf(Assert.Single(ops, i => i.OpCode == OpNop));
+        Assert.InRange(nop, ops.FindIndex(i => i.OpCode == OpLabel) + 1, ops.FindIndex(i => i.OpCode == OpFunctionEnd) - 1);
+        Assert.Equal(OpEmitVertex, ops[nop + 1].OpCode);
         ValidateIfAvailable(emission, "vulkan1.1");
+    }
+
+    private static bool ToolAvailable(string tool)
+    {
+        if ((Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator)
+            .Any(dir => File.Exists(Path.Combine(dir, tool)))) return true;
+        Console.WriteLine($"Skipping optional validation because {tool} is unavailable.");
+        return false;
+    }
+
+    private static void CompileGeometryIfAvailable(string source)
+    {
+        string tool = OperatingSystem.IsWindows() ? "dxc.exe" : "dxc";
+        if (!ToolAvailable(tool)) return;
+        var directory = Directory.CreateTempSubdirectory("ruri-gs-");
+        try
+        {
+            File.WriteAllText(Path.Combine(directory.FullName, "shader.hlsl"), source);
+            using var compiler = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                tool, "-T gs_6_0 -E main -Fo shader.dxil shader.hlsl")
+                { WorkingDirectory = directory.FullName, RedirectStandardError = true })!;
+            string error = compiler.StandardError.ReadToEnd();
+            compiler.WaitForExit();
+            Assert.True(compiler.ExitCode == 0, error + Environment.NewLine + source);
+        }
+        finally { directory.Delete(recursive: true); }
     }
 
     private static void ValidateIfAvailable(byte[] bytes, string environment)
     {
         string tool = OperatingSystem.IsWindows() ? "spirv-val.exe" : "spirv-val";
-        if (!(Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator)
-            .Any(dir => File.Exists(Path.Combine(dir, tool)))) return;
+        if (!ToolAvailable(tool)) return;
         using var validator = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
             tool, $"--target-env {environment} -") { RedirectStandardInput = true, RedirectStandardError = true })!;
         validator.StandardInput.BaseStream.Write(bytes);
@@ -726,6 +909,47 @@ public sealed class GeometryInvocationInputTests
         string source = HlslGeometrySystemInputs.Restore("static int vrcr_gs_primitive_27;\n" + Source, plan!);
         Assert.Contains("vrcr_gs_primitive_27 = asint(_ruri_geometry_primitive_id);", source);
         Assert.Contains("vrcr_gs_invocation_12 = vrcr_gs_invocation_12_param;", source);
+    }
+
+    [Theory]
+    [InlineData("case32")]
+    [InlineData("case64")]
+    [InlineData("selector")]
+    [InlineData("bound")]
+    public void UnsignedWideningDistinguishesSwitchOperandsAndInvalidIds(string scenario)
+    {
+        var module = SpirvModule.Parse(BuildGeometrySpirv(0x10300, 0, 2));
+        InsertBefore(module, OpMemoryModel, OpCapability, (uint)Capability.Int64);
+        InsertBefore(module, OpFunction, OpTypeInt, 25, 64, 0);
+        uint wide = scenario == "bound" ? (uint)module.IdBound : 27u;
+        InsertBefore(module, (ushort)Op.ConvertUToF, (ushort)Op.UConvert, 25, wide, 21);
+        module.Instructions.Single(i => i.OpCode == (ushort)Op.ConvertUToF)[3] = wide;
+        if (scenario == "bound")
+            InsertBefore(module, OpEmitVertex, OpIAdd, 25, 28, wide, wide);
+        else
+        {
+            InsertBefore(module, OpEmitVertex, (ushort)Op.SelectionMerge, 28, 0);
+            if (scenario == "case32")
+                InsertBefore(module, OpEmitVertex, OpSwitch, 21, 28, wide, 28);
+            else
+            {
+                InsertBefore(module, OpFunction, OpConstant, 25, 29, 0, 0);
+                InsertBefore(module, OpEmitVertex, OpSwitch, scenario == "selector" ? wide : 29u, 28, wide, wide, 28);
+            }
+            InsertBefore(module, OpEmitVertex, OpLabel, 28);
+        }
+        var input = module.ToBytes();
+        var result = LegacyDx11UnsignedFloatLowering.ApplyForEmission(input);
+        if (scenario is "selector" or "bound") Assert.Same(input, result);
+        else
+        {
+            var ops = SpirvModule.Parse(result).Instructions;
+            Assert.DoesNotContain(ops, i => i.OpCode == (ushort)Op.UConvert);
+            Assert.Equal(21u, Assert.Single(ops, i => i.OpCode == (ushort)Op.ConvertUToF)[3]);
+            Assert.Equal(module.Instructions.Single(i => i.OpCode == OpSwitch).Words.ToArray(),
+                Assert.Single(ops, i => i.OpCode == OpSwitch).Words.ToArray());
+            ValidateIfAvailable(result, "vulkan1.1");
+        }
     }
 
     [Theory]

@@ -380,6 +380,7 @@ internal sealed class DecompilePipeline
             if (source is not null && positionInputLocation is uint sentinelLocation)
             {
                 source = LegacyDx11GeometryPositionInput.RestoreSemantic(source, sentinelLocation);
+                source = LegacyDx11GeometryPositionInput.RestoreBlockCopies(source);
             }
             if (source is not null && systemInputs is not null)
             {

@@ -192,6 +192,8 @@ internal static class HlslGeometrySystemInputs
             interfaceIds = RepairUniformInterface(module, mergedUniforms, interfaceIds, storage, referenced);
         if (interfaceIds.Distinct().Count() != interfaceIds.Length || interfaceIds.Any(id => !storage.ContainsKey(id)))
             throw new InvalidOperationException("Invalid geometry entry interface.");
+        // A GS may execute multiple times without reading InvocationId.
+        needsPlan |= positionLowered && invocations is > 1;
         Plan? plan = needsPlan ? new Plan(inputs.Values.ToArray(), invocations,
             GeometryVertexInput.Analyze(module, entryId, inputTypes, definitions, inputs.Keys),
             inputTypes.Count == inputs.Count) : null;
@@ -432,7 +434,7 @@ internal static class HlslGeometrySystemInputs
 
     // Preserve offsets for edits to the original text, including CRLF and
     // comments between attributes. Ignore apparent declarations in literals.
-    private static string Mask(string source)
+    internal static string Mask(string source)
     {
         char[] mask = source.ToCharArray();
         for (int i = 0; i < source.Length;)

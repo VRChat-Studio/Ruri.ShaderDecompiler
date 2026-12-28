@@ -41,6 +41,7 @@ internal static class LegacyDx11UnsignedFloatLowering
                     throw new ArgumentException("Malformed SPIR-V result id.");
             }
         }
+        LiveUseCounter? uses = null;
         bool changed = false;
         foreach (SpirvInstruction conversion in module.Instructions)
         {
@@ -57,18 +58,16 @@ internal static class LegacyDx11UnsignedFloatLowering
                 || Shape(definitions, conversion[1], 22, 32, 0) != lanes)
                 continue;
             uint wideId = widening[2];
+            if (wideId == 0 || wideId >= module.IdBound) continue;
             // Unknown semantic annotations are not ours to discard or reinterpret.
             if (module.Instructions.Any(i => IsAnnotated(i, wideId)))
                 continue;
-            conversion[3] = widening[3];
-            // Literal-aware counter: a constant's bits must not masquerade as an SSA use.
-            // Require this to be the ONLY live consumer. Genuine 64-bit graphs stay intact.
-            LiveUseCounter uses = LiveUseCounter.Build(module);
-            if (uses.HasLiveConsumer(wideId))
-            {
-                conversion[3] = wideId;
+            // Rewiring only adds uses of uint32 values, never another uint64 candidate.
+            uses ??= LiveUseCounter.Build(module);
+            int consumers = uses.ConsumerCount(wideId);
+            if (consumers != 1 && consumers != 1 + SwitchLiteralCount(module, definitions, wideId))
                 continue;
-            }
+            conversion[3] = widening[3];
             uses.Retire(widening);
             changed = true;
         }
@@ -86,6 +85,27 @@ internal static class LegacyDx11UnsignedFloatLowering
         });
         // Unused Int64 type/capability declarations are left intact. Never prune true64.
         return module.ToBytes();
+    }
+
+    // The shared counter includes all OpSwitch operands. Discount only proven
+    // literal words, leaving the selector, default and case labels counted.
+    private static int SwitchLiteralCount(SpirvModule module, Dictionary<uint, SpirvInstruction> definitions, uint id)
+    {
+        int count = 0;
+        foreach (var op in module.Instructions)
+        {
+            if (op.OpCode != SpvOpCode.OpSwitch || op.WordCount < 3 ||
+                !definitions.TryGetValue(op[1], out var selector) ||
+                SpvInstructionTraits.GetResultTypeIdIndex(selector) is not int slot ||
+                definitions.GetValueOrDefault(selector[slot]) is not { OpCode: SpvOpCode.OpTypeInt, WordCount: 4 } type ||
+                type[2] is not (8 or 16 or 32 or 64)) continue;
+            int stride = type[2] == 64 ? 3 : 2;
+            if ((op.WordCount - 3) % stride != 0) continue;
+            for (int i = 3; i < op.WordCount; i += stride)
+                for (int j = 0; j < stride - 1; j++)
+                    if (op[i + j] == id) count++;
+        }
+        return count;
     }
 
     private static bool IsAnnotated(SpirvInstruction instruction, uint id)
