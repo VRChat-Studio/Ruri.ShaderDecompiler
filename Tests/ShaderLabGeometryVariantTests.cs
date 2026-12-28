@@ -1,4 +1,6 @@
 using Ruri.ShaderTools.Unity.ShaderLab;
+using Ruri.ShaderTools.Pipeline;
+using Silk.NET.SPIRV;
 using Xunit;
 using static Ruri.ShaderTools.Unity.ShaderLab.ShaderLabKeywordDisposition;
 
@@ -148,6 +150,44 @@ public sealed partial class ShaderLabVariantTests
             }
             """).Replace("TriangleStream", kind);
         return pass;
+    }
+
+    [Fact]
+    public void StandalonePrimitiveIdLinksWithoutEntryEdits()
+    {
+        var pass = EmissionPass("entry_stream.Append(o);");
+        var gs = pass.ProgGeometry!.SubPrograms.Single();
+        string source = HlslGeometrySystemInputs.Restore("static int vrcr_gs_primitive_27;\n" + gs.SourceCode,
+            new([new(BuiltIn.PrimitiveId, 27, "int")], 1, new("triangle", 3)));
+        Assert.Contains("uint _ruri_geometry_primitive_id : SV_PrimitiveID", source);
+        Assert.Contains("vrcr_gs_primitive_27 = asint(_ruri_geometry_primitive_id);", source);
+        gs.SourceCode = source;
+        var result = LegacyDx11GeometryInterfaceLinker.Link(pass, allowPadding: false);
+        Assert.True(result.Success, result.Diagnostic);
+        Assert.Equal(source, gs.SourceCode);
+    }
+
+    [Theory]
+    [InlineData("float4", false, true)]
+    [InlineData("uint", false, false)]
+    [InlineData("float4", true, false)]
+    public void RecoveredVertexFieldStillRequiresProducerAndSupportedTopology(string type, bool instanced, bool accepted)
+    {
+        var pass = EmissionPass("entry_stream.Append(o);");
+        var gs = pass.ProgGeometry!.SubPrograms.Single();
+        string stripped = gs.SourceCode!.Replace("struct SPIRV_Cross_Input { float4 v : TEXCOORD0; };", "");
+        var plan = new HlslGeometrySystemInputs.Plan(
+            instanced ? [new(BuiltIn.InvocationId, 12, "uint")] : [], instanced ? 32u : 1u, new("triangle", 3), true);
+        string source = HlslGeometrySystemInputs.Restore(
+            (instanced ? "static uint vrcr_gs_invocation_12;\n" : "") + stripped, plan);
+        Assert.Contains("float4 _ruri_geometry_unused : TEXCOORD0;", source);
+        Assert.Equal(instanced, source.Contains("SV_GSInstanceID"));
+        var vs = pass.ProgVertex!.SubPrograms.Single();
+        vs.SourceCode = vs.SourceCode!.Replace("float4 v :", type + " v :");
+        gs.SourceCode = source;
+        var result = LegacyDx11GeometryInterfaceLinker.Link(pass, allowPadding: false);
+        Assert.Equal(accepted, result.Success);
+        Assert.Equal(source, gs.SourceCode);
     }
 
     private static void AssertEmissionRejected(UnitySerializedPass pass)

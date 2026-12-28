@@ -49,8 +49,6 @@ internal static class LegacyDx11GeometryPositionInput
         var entries = instructions.Where(i => i.Op == OpEntryPoint).ToList();
         if (!entries.Any(i => i.Words >= 4 && Read(bytes, i.Start + 4) == ExecutionModelGeometry))
             return (bytes, null);
-        if (entries.Count != 1 || entries[0].Words < 4)
-            throw new InvalidOperationException("Single-entry geometry module required for BuiltIn Position input lowering.");
 
         var float32Types = new HashSet<uint>();
         var vec4Types = new HashSet<uint>();
@@ -150,6 +148,8 @@ internal static class LegacyDx11GeometryPositionInput
 
         if (inputBuiltInPositions.Count == 0)
             return (bytes, null);
+        if (entries.Count != 1 || entries[0].Words < 4)
+            throw new InvalidOperationException("Single-entry geometry module required for BuiltIn Position input lowering.");
         if (inputBuiltInPositions.Count != 1)
             throw new InvalidOperationException("Multiple geometry Input BuiltIn Position variables are not supported.");
 

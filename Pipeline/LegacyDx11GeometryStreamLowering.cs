@@ -36,8 +36,8 @@ internal static class LegacyDx11GeometryStreamLowering
         if (!reader.AtEnd)
             throw new ArgumentException("Malformed SPIR-V instruction length.");
         // A binder can still select a non-geometry entry. Never rewrite shared
-        // functions here. SM50 GeometryPositionInput enforces single-entry
-        // emission once the actual HLSL geometry entry has been selected.
+        // functions here. Position and system input lowering also require
+        // a single entry before changing any selected geometry inputs.
         if (!geometry || entries != 1)
             return bytes;
         var integerTypes = new HashSet<uint>();

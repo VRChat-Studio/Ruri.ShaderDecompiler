@@ -51,6 +51,8 @@ internal static class AliasedBindingMergeStage
 
             RebaseAccessChains(context.Module, aliases, survivor);
             RetireAliases(context, aliases);
+            context.MergedUniforms ??= new();
+            foreach (uint alias in aliases) context.MergedUniforms.Add(alias, survivor);
 
             context.Note($"[merge set={group.Key.Set} binding={group.Key.Binding}] collapsed {aliases.Count} duplicate OpVariable(s) onto survivor %{survivor}");
         }

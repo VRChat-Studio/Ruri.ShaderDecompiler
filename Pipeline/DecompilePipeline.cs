@@ -110,7 +110,7 @@ internal sealed class DecompilePipeline
                 : injected;
             string source = legacyTessellation
                 ? LegacyDx11TessellationEmitter.Emit(binary, HlslStructTypeNaming.Disambiguate(injected, plan.FlattenedBlocks), plan, _driver)
-                : Emit(emission, symbols, plan);
+                : Emit(emission, symbols, plan, format == ShaderBinaryFormat.Dxbc ? binary : null);
 
             result.Success = true;
             result.FailedStage = DecompileStage.Completed;
@@ -359,27 +359,32 @@ internal sealed class DecompilePipeline
         return plan;
     }
 
-    private string Emit(byte[] spirv, SerializedProgramData symbols, EmissionPlan plan)
+    private string Emit(byte[] spirv, SerializedProgramData symbols, EmissionPlan plan, byte[]? dxbc)
     {
         spirv = HlslStructTypeNaming.Disambiguate(spirv, plan.FlattenedBlocks);
         string? source;
         if (plan.Language == EmitLanguage.Hlsl && plan.EntryPoint.Stage == PipelineStage.Geometry)
         {
             byte[] emitSpirv = spirv;
+            // The backend spells a redundant uint32 -> uint64 -> float widening
+            // as a uint64_t constructor that glslang rejects. Keep real 64-bit math.
+            if (plan.ShaderModel != 50 && dxbc != null)
+                emitSpirv = LegacyDx11UnsignedFloatLowering.Apply(emitSpirv);
             uint? positionInputLocation = null;
             if (plan.ShaderModel == 50)
             {
                 (emitSpirv, positionInputLocation) = LegacyDx11GeometryPositionInput.Lower(emitSpirv);
             }
-            (emitSpirv, HlslGeometryInvocationInput.Plan? invocationPlan) = HlslGeometryInvocationInput.Lower(emitSpirv);
+            (emitSpirv, HlslGeometrySystemInputs.Plan? systemInputs) = HlslGeometrySystemInputs.Lower(
+                emitSpirv, _structurer.MergedUniforms, plan.EntryPoint.Name);
             source = _driver.Emit(emitSpirv, plan);
             if (source is not null && positionInputLocation is uint sentinelLocation)
             {
                 source = LegacyDx11GeometryPositionInput.RestoreSemantic(source, sentinelLocation);
             }
-            if (source is not null && invocationPlan is not null)
+            if (source is not null && systemInputs is not null)
             {
-                source = HlslGeometryInvocationInput.Restore(source, invocationPlan);
+                source = HlslGeometrySystemInputs.Restore(source, systemInputs, dxbc);
             }
         }
         else

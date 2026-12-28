@@ -64,8 +64,12 @@ internal sealed class ConstantBufferStructurer
     /// failure dump so an unstructured buffer is always attributable.</summary>
     public string LastRewriteSummary { get; private set; } = string.Empty;
 
+    /// <summary>Retired Uniform IDs and the variables that received their access chains.</summary>
+    public IReadOnlyDictionary<uint, uint>? MergedUniforms { get; private set; }
+
     internal void ResetRunState()
     {
+        MergedUniforms = null;
         LastRewriteApplied = false;
         LastRewriteSummary = string.Empty;
         _resolvedBlockNames.Clear();
@@ -81,11 +85,13 @@ internal sealed class ConstantBufferStructurer
 
     public byte[] Rewrite(byte[] spirv, SerializedProgramData symbols)
     {
+        MergedUniforms = null;
         LastRewriteApplied = false;
         _resolvedBlockNames.Clear();
 
         var context = new StructuringContext(spirv, symbols);
         string? haltedAt = Schedule.Execute(context);
+        MergedUniforms = context.MergedUniforms;
 
         LastRewriteApplied = haltedAt is null && context.Plans.Count > 0;
         LastRewriteSummary = context.Summary.Count == 0
