@@ -84,13 +84,16 @@ public sealed class GeometryInvocationInputTests
             && i[2] == Decoration.BuiltIn && i[3] == (uint)BuiltIn.InvocationId);
     }
 
-    [Fact]
-    public void InstancedGeometryComposesWithPositionInputLoweringOnSm50()
+    [Theory]
+    [InlineData(50u)]
+    [InlineData(51u)]
+    [InlineData(60u)]
+    public void InstancedGeometryComposesWithPositionInputLowering(uint model)
     {
         using var decompiler = new ShaderDecompiler();
         DecompileResult result = decompiler.Decompile(InstancedGeometryWithPositionDxbc, new DecompileOptions
         {
-            ShaderModel = 50,
+            ShaderModel = model,
             KeepIntermediates = true,
         });
 
@@ -100,11 +103,112 @@ public sealed class GeometryInvocationInputTests
         Assert.Contains("[maxvertexcount(3)]", source);
         var input = Assert.Single(Regex.Matches(source, @"\bstruct\s+SPIRV_Cross_Input\s*\{([^{}]*)\}"));
         Assert.Single(Regex.Matches(input.Groups[1].Value, @":\s*SV_Position\s*;"));
-        var (position, location) = LegacyDx11GeometryPositionInput.Lower(result.FinalSpirv!);
+        Assert.Equal(result.SpirvAfterFrontend, result.FinalSpirv);
+        var snapshot = result.FinalSpirv!.ToArray();
+        var ops = SpirvModule.Parse(snapshot).Instructions;
+        Assert.Equal(2, ops.Count(i => i.OpCode == OpDecorate && i[2] == Decoration.BuiltIn && i[3] == (uint)BuiltIn.Position));
+        Assert.Equal(model != 50, ops.Any(i => i.OpCode == (ushort)Op.UConvert));
+        var emission = model == 50 ? result.FinalSpirv! : LegacyDx11UnsignedFloatLowering.ApplyForEmission(result.FinalSpirv!);
+        var (position, location) = LegacyDx11GeometryPositionInput.Lower(emission, "main");
+        Assert.Equal(snapshot, result.FinalSpirv);
         Assert.NotNull(location);
         Assert.DoesNotContain($"TEXCOORD{location};", input.Groups[1].Value);
         AssertTemporaryLayout(position);
+        ValidateIfAvailable(HlslGeometrySystemInputs.Lower(position, positionLowered: true).Spirv, "vulkan1.3");
         Assert.Matches(@"uint vrcr_gs_invocation_\d+_param : SV_GSInstanceID", source);
+    }
+
+    [Theory]
+    [InlineData(51u, false)]
+    [InlineData(60u, false)]
+    [InlineData(51u, true)]
+    [InlineData(60u, true)]
+    public void PositionOutsideSelectedInterfaceIsIgnored(uint model, bool secondGeometry)
+    {
+        var module = SpirvModule.Parse(BuildGeometrySpirv(0x10300, 0, null, false,
+            secondStage: secondGeometry ? ExecutionModel.Geometry : null));
+        InsertBefore(module, OpTypeVoid, OpDecorate, 27, Decoration.BuiltIn, (uint)BuiltIn.Position);
+        InsertBefore(module, OpFunction, OpVariable, 13, 27, StorageClass.Input);
+        string name = secondGeometry ? "gs" : "main";
+        var bytes = module.ToBytes();
+        ValidateIfAvailable(bytes, "vulkan1.1");
+        Assert.Same(bytes, LegacyDx11GeometryPositionInput.Lower(bytes, name).Spirv);
+        if (secondGeometry)
+            Assert.Throws<InvalidOperationException>(() => LegacyDx11GeometryPositionInput.Lower(bytes, "other"));
+
+        using var decompiler = new ShaderDecompiler();
+        var result = decompiler.Decompile(bytes, new DecompileOptions
+        {
+            ShaderModel = model, Symbols = new() { EntryPoint = name }, KeepIntermediates = true,
+        });
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.Equal(bytes, result.FinalSpirv);
+        var input = Assert.Single(Regex.Matches(result.SourceCode!, @"\bstruct\s+SPIRV_Cross_Input\s*\{([^{}]*)\}"));
+        Assert.DoesNotContain("SV_Position", input.Groups[1].Value);
+        Assert.Contains("TEXCOORD0", input.Groups[1].Value);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PositionLocationFollowsAllMatrixColumns(bool member)
+    {
+        var module = SpirvModule.Parse(BuildGeometrySpirv(0x10300, 0, null, false));
+        var location = module.Instructions.Single(i => i.OpCode == OpDecorate && i[1] == 14);
+        location[2] = Decoration.BuiltIn;
+        location[3] = (uint)BuiltIn.Position;
+        AddInterface(module, 4, 29);
+        // Three vertices, each consuming two locations from a float4x2 matrix.
+        if (member)
+        {
+            InsertBefore(module, OpTypeVoid, OpDecorate, 27, Decoration.Block);
+            InsertBefore(module, OpTypeVoid, OpMemberDecorate, 27, 0, Decoration.Location, 4);
+        }
+        else InsertBefore(module, OpTypeVoid, OpDecorate, 29, Decoration.Location, 4);
+        InsertBefore(module, OpFunction, OpTypeMatrix, 25, 7, 2);
+        if (member) InsertBefore(module, OpFunction, OpTypeStruct, 27, 25);
+        InsertBefore(module, OpFunction, OpTypeArray, 28, member ? 27u : 25u, 9);
+        InsertBefore(module, OpFunction, OpTypePointer, 30, StorageClass.Input, 28);
+        InsertBefore(module, OpFunction, OpVariable, 30, 29, StorageClass.Input);
+        var bytes = module.ToBytes();
+        var original = bytes.ToArray();
+        var (lowered, sentinel) = LegacyDx11GeometryPositionInput.Lower(bytes);
+        Assert.Equal(6u, sentinel);
+        Assert.Equal(original, bytes);
+        Assert.Contains(SpirvModule.Parse(lowered).Instructions, i =>
+            i.OpCode == OpDecorate && i[1] == 14 && i[2] == Decoration.Location && i[3] == 6);
+        ValidateIfAvailable(lowered, "vulkan1.1");
+    }
+
+    [Fact]
+    public void PositionWithoutSystemParametersCleansOnlyGlobalNops()
+    {
+        var module = SpirvModule.Parse(BuildGeometrySpirv(0x10300, 0, null, false));
+        var location = module.Instructions.Single(i => i.OpCode == OpDecorate && i[1] == 14);
+        location[2] = Decoration.BuiltIn;
+        location[3] = (uint)BuiltIn.Position;
+        InsertBefore(module, OpTypeVoid, OpNop);
+        InsertBefore(module, OpEmitVertex, OpNop);
+        var (position, sentinel) = LegacyDx11GeometryPositionInput.Lower(module.ToBytes());
+        Assert.Equal(0u, sentinel);
+        var (emission, plan) = HlslGeometrySystemInputs.Lower(position, positionLowered: true);
+        Assert.Null(plan);
+        Assert.Single(SpirvModule.Parse(emission).Instructions, i => i.OpCode == OpNop);
+        ValidateIfAvailable(emission, "vulkan1.1");
+    }
+
+    private static void ValidateIfAvailable(byte[] bytes, string environment)
+    {
+        string tool = OperatingSystem.IsWindows() ? "spirv-val.exe" : "spirv-val";
+        if (!(Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator)
+            .Any(dir => File.Exists(Path.Combine(dir, tool)))) return;
+        using var validator = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+            tool, $"--target-env {environment} -") { RedirectStandardInput = true, RedirectStandardError = true })!;
+        validator.StandardInput.BaseStream.Write(bytes);
+        validator.StandardInput.Close();
+        string error = validator.StandardError.ReadToEnd();
+        validator.WaitForExit();
+        Assert.True(validator.ExitCode == 0, error);
     }
 
     [Fact]
@@ -217,7 +321,14 @@ public sealed class GeometryInvocationInputTests
         if (secondStage is ExecutionModel other)
         {
             Op(OpEntryPoint, [executionModel, 4, 0x7367, .. ids]); // gs
-            Op(OpEntryPoint, (uint)other, 28, other == ExecutionModel.Vertex ? 0x7376u : 0x7370u, 30); // vs / ps
+            if (other == ExecutionModel.Geometry)
+            {
+                Op(OpEntryPoint, (uint)other, 28, 0x6568746f, 0x72, 30, 27); // other
+                Op(OpExecutionMode, 28, (uint)ExecutionMode.Triangles);
+                Op(OpExecutionMode, 28, (uint)ExecutionMode.OutputTriangleStrip);
+                Op(OpExecutionMode, 28, (uint)ExecutionMode.OutputVertices, 3);
+            }
+            else Op(OpEntryPoint, (uint)other, 28, other == ExecutionModel.Vertex ? 0x7376u : 0x7370u, 30); // vs / ps
             if (other == ExecutionModel.Fragment)
                 Op(OpExecutionMode, 28, (uint)ExecutionMode.OriginUpperLeft);
         }
@@ -245,7 +356,7 @@ public sealed class GeometryInvocationInputTests
         if (primitiveOutput) Op(OpDecorate, 3, Decoration.BuiltIn, (uint)BuiltIn.PrimitiveId);
         if (primitiveId) Op(OpDecorate, 27, Decoration.BuiltIn, (uint)BuiltIn.PrimitiveId);
         if (secondStage is not null)
-            Op(OpDecorate, 30, secondStage == ExecutionModel.Vertex ? Decoration.BuiltIn : Decoration.Location, 0);
+            Op(OpDecorate, 30, secondStage == ExecutionModel.Fragment ? Decoration.Location : Decoration.BuiltIn, 0);
 
         Op(OpTypeVoid, 1);
         Op((ushort)Silk.NET.SPIRV.Op.TypeFunction, 2, 1);
@@ -322,7 +433,12 @@ public sealed class GeometryInvocationInputTests
         {
             Op(OpFunction, 1, 28, 0, 2);
             Op(OpLabel, 29);
-            Op(OpCompositeConstruct, 7, 31, 20, 20, 20, 20);
+            if (secondStage == ExecutionModel.Geometry)
+            {
+                Op(OpAccessChain, 17, 25, 27, 19);
+                Op(OpLoad, 7, 31, 25);
+            }
+            else Op(OpCompositeConstruct, 7, 31, 20, 20, 20, 20);
             Op(OpStore, 30, 31);
             Op(253);
             Op(OpFunctionEnd);

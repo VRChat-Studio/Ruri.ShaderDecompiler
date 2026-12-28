@@ -372,13 +372,10 @@ internal sealed class DecompilePipeline
         string? source;
         if (plan.Language == EmitLanguage.Hlsl && plan.EntryPoint.Stage == PipelineStage.Geometry)
         {
-            uint? positionInputLocation = null;
-            if (plan.ShaderModel == 50)
-            {
-                (emitSpirv, positionInputLocation) = LegacyDx11GeometryPositionInput.Lower(emitSpirv);
-            }
+            (emitSpirv, uint? positionInputLocation) = LegacyDx11GeometryPositionInput.Lower(
+                emitSpirv, plan.EntryPoint.Name);
             (emitSpirv, HlslGeometrySystemInputs.Plan? systemInputs) = HlslGeometrySystemInputs.Lower(
-                emitSpirv, _structurer.MergedUniforms, plan.EntryPoint.Name);
+                emitSpirv, _structurer.MergedUniforms, plan.EntryPoint.Name, positionInputLocation.HasValue);
             source = _driver.Emit(emitSpirv, plan);
             if (source is not null && positionInputLocation is uint sentinelLocation)
             {

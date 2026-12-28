@@ -37,7 +37,7 @@ internal static class HlslGeometrySystemInputs
         GeometryVertexInput Topology, bool Stripped = false);
 
     public static (byte[] Spirv, Plan? Plan) Lower(byte[] bytes, IReadOnlyDictionary<uint, uint>? mergedUniforms = null,
-        string? entryName = null)
+        string? entryName = null, bool positionLowered = false)
     {
         var words = MemoryMarshal.Cast<byte, uint>(bytes.AsSpan());
         if (words.Length < SpirvModule.HeaderWordCount || bytes.Length % sizeof(uint) != 0 || words[0] != SpirvModule.MagicNumber)
@@ -108,7 +108,8 @@ internal static class HlslGeometrySystemInputs
             throw new InvalidOperationException("Single-entry geometry module required for system input lowering.");
         }
         bool needsPlan = decorations.Count != 0 || inputTypes.Count == 0;
-        if (!needsPlan && mergedUniforms == null) return (bytes, null);
+        // A Position-only rewrite still needs declaration ordering and global Nop cleanup.
+        if (!needsPlan && mergedUniforms == null && !positionLowered) return (bytes, null);
         if (definitions.GetValueOrDefault(entryId)?.OpCode != OpFunction)
             throw new InvalidOperationException("Missing geometry entry function.");
         var inputs = new Dictionary<uint, Input>();
