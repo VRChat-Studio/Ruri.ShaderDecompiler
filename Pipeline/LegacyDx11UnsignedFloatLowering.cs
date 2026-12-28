@@ -8,7 +8,20 @@ internal static class LegacyDx11UnsignedFloatLowering
 {
     private const ushort ConvertUToF = 112, UConvert = 113;
 
-    public static byte[] Apply(byte[] bytes)
+    // Most DXBC modules have no Int64 capability. Avoid allocating a module and
+    // definition table for those on the default batch emission path.
+    public static byte[] ApplyForEmission(byte[] bytes)
+    {
+        var reader = new SpirvModule.InstructionReader(SpirvModule.ReadWords(bytes));
+        while (reader.MoveNext() && reader.OpCode == SpvOpCode.OpCapability)
+            if (reader.Current is [_, (uint)Silk.NET.SPIRV.Capability.Int64])
+                return Apply(bytes, preserveSnapshotLayout: false);
+        return bytes;
+    }
+
+    public static byte[] Apply(byte[] bytes) => Apply(bytes, preserveSnapshotLayout: true);
+
+    private static byte[] Apply(byte[] bytes, bool preserveSnapshotLayout)
     {
         // SpirvModule.Parse stops at malformed tails; do not normalize such input.
         var words = MemoryMarshal.Cast<byte, uint>(bytes.AsSpan());
@@ -57,13 +70,22 @@ internal static class LegacyDx11UnsignedFloatLowering
                 continue;
             }
             uses.Retire(widening);
-            foreach (SpirvInstruction instruction in module.Instructions)
-                if (instruction.OpCode == 5 && instruction.WordCount >= 2 && instruction[1] == wideId)
-                    instruction.MakeNop();
             changed = true;
         }
+        if (!changed) return bytes;
+
+        // Preserve the historical SM 50 snapshot layout. In an emission copy
+        // delete retired debug names outright, since OpNop requires a block.
+        module.Instructions.RemoveAll(i =>
+        {
+            if (i.OpCode != SpvOpCode.OpName || i.WordCount < 2 ||
+                definitions.GetValueOrDefault(i[1])?.OpCode != SpvOpCode.OpNop) return false;
+            if (!preserveSnapshotLayout) return true;
+            i.MakeNop();
+            return false;
+        });
         // Unused Int64 type/capability declarations are left intact. Never prune true64.
-        return changed ? module.ToBytes() : bytes;
+        return module.ToBytes();
     }
 
     private static bool IsAnnotated(SpirvInstruction instruction, uint id)
