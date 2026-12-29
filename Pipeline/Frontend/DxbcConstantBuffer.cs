@@ -10,6 +10,7 @@ internal static class DxbcConstantBuffer
     {
         const uint shdr = 0x52444853, shex = 0x58454853;
         const uint customData = 53, declareBuffer = 89;
+        const uint lengthMask = 0x7f000000, dynamicIndexed = 0x800, extendedOperand = 0x80000000;
         if ((uint)binding >= 14) return null;
         ReadOnlySpan<byte> code;
         try
@@ -34,13 +35,26 @@ internal static class DxbcConstantBuffer
             if (length < (opcode == customData ? 2u : 1u) || length > words.Length - i) return null;
             if (opcode == declareBuffer)
             {
-                // cbN[M], two immediate indices, identity swizzle, no extensions.
-                if (token is not (0x04000059 or 0x04000859) || words[i + 1] != 0x00208e46
-                    || words[i + 2] >= 14 || words[i + 3] is 0 or > 4096) return null;
-                if (words[i + 2] == binding)
+                // cbN[M] has two immediate indices and an identity swizzle.
+                // Only the operand may be extended. Reserve both indices while
+                // following its continuation bits within this instruction.
+                if (length < 4 || (token & ~(lengthMask | dynamicIndexed)) != declareBuffer) return null;
+                var declaration = words.Slice(i, (int)length);
+                uint operand = declaration[1];
+                if ((operand & ~extendedOperand) != 0x00208e46) return null;
+                int cursor = 2;
+                while ((operand & extendedOperand) != 0)
                 {
-                    if (count.HasValue || (token & 0x800) == 0) return null;
-                    count = (int)words[i + 3];
+                    if (cursor >= declaration.Length - 2) return null;
+                    operand = declaration[cursor++];
+                }
+                if (cursor != declaration.Length - 2) return null;
+                uint slot = declaration[cursor], registers = declaration[cursor + 1];
+                if (slot >= 14 || registers is 0 or > 4096) return null;
+                if (slot == binding)
+                {
+                    if (count.HasValue || (token & dynamicIndexed) == 0) return null;
+                    count = (int)registers;
                 }
             }
             i += (int)length;

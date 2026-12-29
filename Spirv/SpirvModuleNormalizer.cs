@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using Ruri.ShaderTools.Spirv.Analysis;
 using Ruri.ShaderTools.Spirv.Interstage;
 using static Ruri.ShaderTools.Spirv.SpvOpCode;
+using LayoutOp = Ruri.ShaderTools.Spirv.SpvOperandLayoutOpcode;
 
 namespace Ruri.ShaderTools.Spirv;
 
@@ -36,23 +37,8 @@ internal static class SpirvModuleNormalizer
     internal static void Normalize(SpirvModule module, IReadOnlyDictionary<uint, uint>? mergedUniforms = null)
     {
         var ops = module.Instructions;
-        bool inFunction = false;
-        var globals = new Dictionary<uint, uint>();
-        ops.RemoveAll(i =>
-        {
-            if (i.OpCode is OpFunction or OpFunctionEnd)
-            {
-                if (inFunction == (i.OpCode == OpFunction))
-                    throw new InvalidOperationException("Unbalanced SPIR-V function boundaries.");
-                inFunction = i.OpCode == OpFunction;
-            }
-            if (!inFunction && i.OpCode == OpVariable && i.WordCount >= 4 && i[3] != StorageClass.Function)
-                globals[i[2]] = i[3];
-            return !inFunction && i.OpCode == OpNop;
-        });
-
-        if (inFunction) throw new InvalidOperationException("Unterminated SPIR-V function.");
         var definitions = ResultIdTable.Build(module, validateIds: true);
+        var globals = ScanModule(ops, definitions);
         int end = ops.FindIndex(i => i.OpCode == OpFunction);
         if (end < 0) end = ops.Count;
         var prefix = ops.GetRange(0, end);
@@ -61,6 +47,60 @@ internal static class SpirvModuleNormalizer
         OrderPrefix(prefix);
         ops.RemoveRange(0, end);
         ops.InsertRange(0, prefix);
+    }
+
+    private static Dictionary<uint, uint> ScanModule(List<SpirvInstruction> ops, ResultIdTable definitions)
+    {
+        var globals = new Dictionary<uint, uint>();
+        var entriesWithoutBody = new HashSet<uint>();
+        uint function = 0;
+        bool seenFunction = false, pendingLine = false;
+        ops.RemoveAll(i =>
+        {
+            if (i.OpCode == OpEntryPoint)
+            {
+                if (seenFunction || i.WordCount < 4 || definitions.DefinitionOf(i[2]) is not { OpCode: OpFunction, WordCount: 5 })
+                    throw new InvalidOperationException("Invalid SPIR-V entry point function.");
+                entriesWithoutBody.Add(i[2]);
+            }
+            if (i.OpCode is OpFunction or OpFunctionEnd)
+            {
+                if ((function != 0) == (i.OpCode == OpFunction))
+                    throw new InvalidOperationException("Unbalanced SPIR-V function boundaries.");
+                function = i.OpCode == OpFunction ? i[2] : 0;
+                seenFunction = true;
+                pendingLine = false;
+                return false;
+            }
+            if (function != 0)
+            {
+                // An imported function declaration has no basic block.
+                if (i.OpCode == OpLabel) entriesWithoutBody.Remove(function);
+                return false;
+            }
+
+            // Check the original target before removing NOPs or pruning metadata.
+            // Between functions a marker can only precede another OpFunction.
+            if (i.OpCode is OpLine or OpNoLine)
+            {
+                if (i.OpCode == OpLine
+                    ? i.WordCount != 4 || definitions.DefinitionOf(i[1])?.OpCode != OpString
+                    : i.WordCount != 1)
+                    throw new InvalidOperationException("Malformed SPIR-V line marker.");
+                pendingLine = true;
+                return false;
+            }
+            if (pendingLine && (seenFunction || i.OpCode == OpNop || Section(i.OpCode) != GlobalSection))
+                throw new InvalidOperationException($"Invalid SPIR-V line marker target {i.OpCode}.");
+            pendingLine = false;
+            if (i.OpCode == OpVariable && i.WordCount >= 4 && i[3] != StorageClass.Function)
+                globals[i[2]] = i[3];
+            return i.OpCode == OpNop;
+        });
+        if (function != 0) throw new InvalidOperationException("Unterminated SPIR-V function.");
+        if (entriesWithoutBody.Count != 0) throw new InvalidOperationException("SPIR-V entry point has no function body.");
+        if (pendingLine) throw new InvalidOperationException("SPIR-V line marker without a target.");
+        return globals;
     }
 
     private static void NormalizeEntryPoints(SpirvModule module, List<SpirvInstruction> prefix,
@@ -140,6 +180,8 @@ internal static class SpirvModuleNormalizer
         });
     }
 
+    private const int GlobalSection = 13;
+
     // SPIR-V 2.4. Keep each source continuation with its source. Group definitions
     // precede the decorations on them, which precede applications to targets.
     private static int Section(ushort op) => op switch
@@ -157,13 +199,12 @@ internal static class SpirvModuleNormalizer
         OpDecorationGroup => 10,
         OpDecorate or OpMemberDecorate or OpDecorateId or OpDecorateString or OpMemberDecorateString => 11,
         OpGroupDecorate or OpGroupMemberDecorate => 12,
-        _ => 13,
+        _ => GlobalSection,
     };
 
     private static void OrderPrefix(List<SpirvInstruction> prefix)
     {
-        const int globalSection = 13;
-        var sections = new List<SpirvInstruction>[globalSection + 1];
+        var sections = new List<SpirvInstruction>[GlobalSection + 1];
         var lines = new Dictionary<SpirvInstruction, List<SpirvInstruction>>();
         List<SpirvInstruction>? pending = null;
         foreach (var i in prefix)
@@ -175,13 +216,13 @@ internal static class SpirvModuleNormalizer
             }
             int section = Section(i.OpCode);
             (sections[section] ??= []).Add(i);
-            if (section == globalSection && pending != null)
+            if (pending != null)
             {
                 lines.Add(i, pending);
                 pending = null;
             }
         }
-        if (sections[globalSection] is { } declarations) OrderDeclarations(declarations);
+        if (sections[GlobalSection] is { } declarations) OrderDeclarations(declarations);
         prefix.Clear();
         foreach (var section in sections)
         {
@@ -259,14 +300,24 @@ internal static class SpirvModuleNormalizer
     private static void CollectDeclarationDependencies(SpirvInstruction i, HashSet<uint> ids)
     {
         var w = i.Words;
+        // A known result layout says nothing about the other ID operands.
+        // Admit only declarations whose full dependency grammar is handled below.
         int minimum = i.OpCode switch
         {
+            OpTypeVoid or OpTypeBool or OpTypeSampler or OpTypeStruct or
+                (ushort)LayoutOp.OpTypeEvent or (ushort)LayoutOp.OpTypeDeviceEvent or
+                (ushort)LayoutOp.OpTypeReserveId or (ushort)LayoutOp.OpTypeQueue or
+                (ushort)LayoutOp.OpTypePipeStorage or (ushort)LayoutOp.OpTypeNamedBarrier => 2,
+            OpTypeRuntimeArray or OpTypeSampledImage or OpTypeFunction or OpTypeFloat or OpTypeForwardPointer or
+                OpTypeOpaque or (ushort)LayoutOp.OpTypePipe or OpUndef or OpConstantTrue or OpConstantFalse or
+                OpConstantNull or OpSpecConstantTrue or OpSpecConstantFalse or
+                OpConstantComposite or OpSpecConstantComposite => 3,
             OpTypeVector or OpTypeMatrix or OpTypeArray or OpTypePointer or OpTypeInt or
                 OpVariable or OpConstant or OpSpecConstant => 4,
-            OpTypeImage => 9,
-            OpTypeRuntimeArray or OpTypeSampledImage or OpTypeFunction or OpTypeFloat or OpTypeForwardPointer => 3,
             OpSpecConstantOp => 5,
-            _ => 1
+            OpConstantSampler or (ushort)LayoutOp.OpConstantPipeStorage => 6,
+            OpTypeImage => 9,
+            _ => throw new InvalidOperationException($"Unsupported SPIR-V declaration opcode {i.OpCode}.")
         };
         if (w.Length < minimum) throw new InvalidOperationException($"Malformed SPIR-V declaration opcode {i.OpCode}.");
         if (SpvInstructionTraits.GetResultTypeIdIndex(i) is int type) ids.Add(w[type]);
@@ -295,9 +346,16 @@ internal static class SpirvModuleNormalizer
                 // Embedded opcode and trailing component indices are literals.
                 int end = w[3] switch
                 {
-                    OpCompositeExtract or (ushort)SpvOperandLayoutOpcode.OpGenericCastToPtrExplicit => 5,
+                    OpCompositeExtract or (ushort)LayoutOp.OpGenericCastToPtrExplicit => 5,
                     OpCompositeInsert or OpVectorShuffle => 6,
-                    _ => w.Length
+                    // Core casts, arithmetic, logical/comparison and bit operations
+                    // in these ranges take only IDs, as do the access chains.
+                    >= (ushort)LayoutOp.OpConvertFToU and <= (ushort)LayoutOp.OpGenericCastToPtr or OpBitcast or
+                    >= (ushort)LayoutOp.OpSNegate and <= (ushort)LayoutOp.OpFMod or
+                    >= (ushort)LayoutOp.OpLogicalEqual and <= (ushort)LayoutOp.OpSLessThanEqual or
+                    >= OpShiftRightLogical and <= (ushort)LayoutOp.OpNot or
+                    OpAccessChain or OpInBoundsAccessChain or OpPtrAccessChain or OpInBoundsPtrAccessChain => w.Length,
+                    _ => throw new InvalidOperationException($"Unsupported specialization opcode {w[3]}.")
                 };
                 if (w.Length < end) throw new InvalidOperationException("Malformed specialization operation.");
                 foreach (uint id in w[4..end]) ids.Add(id);

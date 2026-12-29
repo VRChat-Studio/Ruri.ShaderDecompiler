@@ -175,6 +175,8 @@ public sealed partial class StereoBufferTests
     [InlineData("conflict")]
     [InlineData("overlap")]
     [InlineData("short")]
+    [InlineData("int4")]
+    [InlineData("uint4")]
     [InlineData("memory")]
     [InlineData("escape")]
     public void CompositeVectorFallbackRejectsUnsafeReads(string defect)
@@ -202,6 +204,8 @@ public sealed partial class StereoBufferTests
             case "conflict": symbols.ConstantBufferParameters[1].Size = 192; break;
             case "overlap": buffer.VectorParameters[1].Index = 32; break;
             case "short": buffer.VectorParameters[0].RowCount = 3; break;
+            case "int4": buffer.VectorParameters[2].Type = ShaderParamType.Int; break;
+            case "uint4": buffer.VectorParameters[2].Type = ShaderParamType.UInt; break;
             case "memory": defs.DefinitionOf(35)!.SetWords([MakeInstructionWord(OpLoad, 5), 3, 35, 60, 1]); break;
             case "escape": ops.Insert(ops.FindIndex(i => i.OpCode == OpStore), Instruction(module, OpCopyObject, 11, 39, 60)); break;
         }
@@ -209,6 +213,90 @@ public sealed partial class StereoBufferTests
         var result = structurer.Rewrite(module.ToBytes(), symbols, _ => 13);
         Assert.False(structurer.LastRewriteApplied);
         Assert.DoesNotContain(SpirvModule.Parse(result).Instructions, i => i.OpCode == OpFunctionCall);
+    }
+
+    [Theory]
+    [InlineData("authored")]
+    [InlineData("offset")]
+    [InlineData("byteOffset")]
+    [InlineData("count")]
+    [InlineData("span")]
+    [InlineData("int4")]
+    [InlineData("uint4")]
+    [InlineData("missingType")]
+    [InlineData("wrongType")]
+    public void DeclaredExtentCannotTrimAnUnprovenTail(string defect)
+    {
+        var symbols = Vectors("Data", 32, new VectorParameter("Values", ShaderParamType.Float, 0, 2, 4));
+        var context = new StructuringContext([], symbols) { DeclaredRegisters = _ => 2 };
+        var block = new FlatBlockView { Binding = new(), ArrayLength = 16, Symbol = symbols.ConstantBufferParameters[0] };
+        var layout = BlockLayoutBuilder.Build(block)!;
+        LayoutGapFiller.FillTail(layout, block.ArrayLength);
+        var plan = new BlockRewritePlan { Block = block, Layout = layout, MemberTypeIds = [5, 6] };
+        layout.Members[0].ResolvedTypeId = 5;
+        var tail = layout.Members[1];
+        tail.ResolvedTypeId = 6;
+        switch (defect)
+        {
+            case "authored": tail.IsSynthesized = false; break;
+            case "offset": tail.RegisterOffset++; break;
+            case "byteOffset": tail.ByteOffset += 16; break;
+            case "count": tail.RegisterCount--; break;
+            case "span": tail.Shape.DeclaredByteSize -= 16; break;
+            case "int4": tail.Shape.ScalarKind = ScalarKind.Int; break;
+            case "uint4": tail.Shape.ScalarKind = ScalarKind.UInt; break;
+            case "missingType": plan.MemberTypeIds.RemoveAt(1); break;
+            case "wrongType": plan.MemberTypeIds[1]++; break;
+            default: throw new ArgumentException(defect);
+        }
+        var types = plan.MemberTypeIds.ToArray();
+        var members = layout.Members.ToArray();
+        PhysicalRegisterAdmission.ApplyDeclaredExtent(context, plan);
+        Assert.Equal(members, layout.Members);
+        Assert.Equal(types, plan.MemberTypeIds);
+        Assert.Equal(16, layout.RequiredRegisterCount);
+        Assert.Empty(context.Summary);
+    }
+
+    private static byte[] DxbcDeclarations(uint model, params uint[] instructions)
+    {
+        uint words = (uint)instructions.Length + 2;
+        uint tag = model == 0x50 ? 0x58454853u : 0x52444853u; // SHEX or SHDR
+        return SpirvLiteral.WordsToBytes([0x43425844, 0, 0, 0, 0, 1, 44 + 4 * words, 1, 36,
+            tag, 4 * words, model, words, .. instructions]);
+    }
+
+    [Theory]
+    [InlineData(0x40u)]
+    [InlineData(0x41u)]
+    [InlineData(0x50u)]
+    public void DynamicDxbcSkipsOperandExtensionChains(uint model)
+    {
+        var binary = DxbcDeclarations(model,
+            0x05000859, 0x80208e46, 1, 3, 13,
+            0x07000859, 0x80208e46, 0x80000001, 0x80000001, 1, 4, 4096);
+        Assert.Equal(13, DxbcConstantBuffer.DynamicRegisterCount(binary, 3));
+        Assert.Equal(4096, DxbcConstantBuffer.DynamicRegisterCount(binary, 4));
+        Assert.Null(DxbcConstantBuffer.DynamicRegisterCount(binary, 1));
+    }
+
+    [Theory]
+    [InlineData(0x01000859u)] // missing operand
+    [InlineData(0x02000859u, 0x80208e46u)] // missing extension
+    [InlineData(0x03000859u, 0x80208e46u, 0x80000001u)] // unterminated
+    [InlineData(0x03000859u, 0x80208e46u, 1u)] // missing indices
+    [InlineData(0x04000859u, 0x80208e46u, 1u, 3u)] // missing extent
+    [InlineData(0x04000859u, 0x80208e46u, 1u, 3u, 0x0100003eu)] // next instruction
+    [InlineData(0x05000859u, 0x80208e46u, 0x80000001u, 3u, 13u)] // chain consumes slot
+    [InlineData(0x06000859u, 0x80208e46u, 1u, 3u, 13u, 0u)] // trailing word
+    [InlineData(0x05000859u, 0x00208e46u, 3u, 13u, 1u)] // unflagged extension
+    [InlineData(0x05000859u, 0x80208e46u, 1u, 3u, 13u, 0x04000859u, 0x00208e46u, 3u, 13u)]
+    public void MalformedOrDuplicateExtendedDxbcDeclarationsFailClosed(params uint[] instructions)
+    {
+        Assert.Null(DxbcConstantBuffer.DynamicRegisterCount(DxbcDeclarations(0x50, instructions), 3));
+        // A bad declaration later in the stream invalidates an earlier match.
+        var binary = DxbcDeclarations(0x50, [0x04000859, 0x00208e46, 3, 13, .. instructions]);
+        Assert.Null(DxbcConstantBuffer.DynamicRegisterCount(binary, 3));
     }
 
     [Fact]

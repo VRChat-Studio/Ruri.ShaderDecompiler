@@ -138,11 +138,16 @@ internal static class PhysicalRegisterAdmission
     public static void ApplyDeclaredExtent(StructuringContext context, BlockRewritePlan plan)
     {
         var layout = plan.Layout;
-        if (plan.Block.Binding.Set != 0 || layout.SerializedRegisterCount is not int size
-            || size >= layout.RequiredRegisterCount || context.DeclaredRegisters?.Invoke(plan.Block.Binding.Binding) != size)
+        if (plan.Block.Binding.Set != 0 || layout.SerializedRegisterCount is not int size || size <= 0
+            || size >= layout.RequiredRegisterCount || layout.RequiredRegisterCount != plan.Block.ArrayLength
+            || layout.Members.Count < 2 || plan.MemberTypeIds.Count != layout.Members.Count)
             return;
 
-        // VectorLayout proved this is exactly the synthetic backing tail.
+        var tail = layout.Members[^1];
+        if (!ValidTail(tail, size, layout.RequiredRegisterCount) || plan.MemberTypeIds[^1] != tail.ResolvedTypeId
+            || context.DeclaredRegisters?.Invoke(plan.Block.Binding.Binding) != size)
+            return;
+
         layout.Members.RemoveAt(layout.Members.Count - 1);
         plan.MemberTypeIds.RemoveAt(plan.MemberTypeIds.Count - 1);
         layout.RequiredRegisterCount = size;
@@ -178,11 +183,12 @@ internal static class PhysicalRegisterAdmission
             stride += child.Shape.Columns;
         }
         return stride * 16 == declaration.StructSize;
-
-        static bool ValidTail(BlockMemberLayout tail, int bodyRegisters, int bufferRegisters)
-            => tail.IsSynthesized && tail.Shape is { Kind: MemberShapeKind.Vector, Rows: 4, Columns: 1 }
-                && tail.RegisterOffset == bodyRegisters
-                && tail.Shape.ArrayLength >= 1
-                && tail.RegisterOffset + tail.Shape.ArrayLength == bufferRegisters;
     }
+
+    private static bool ValidTail(BlockMemberLayout tail, int bodyRegisters, int bufferRegisters)
+        => tail.IsSynthesized && tail.Metadata is null
+            && tail.Shape is { Kind: MemberShapeKind.Vector, ScalarKind: ScalarKind.Float, Rows: 4, Columns: 1 }
+            && tail.RegisterOffset == bodyRegisters && tail.ByteOffset == bodyRegisters * 16L
+            && tail.RegisterCount > 0 && tail.RegisterCount == tail.Shape.ArrayLength
+            && tail.RegisterCount == bufferRegisters - bodyRegisters && tail.SpanBytes == tail.RegisterCount * 16L;
 }

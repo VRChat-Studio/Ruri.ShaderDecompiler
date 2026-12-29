@@ -46,6 +46,49 @@ public sealed class SpirvModuleNormalizerTests
         return SpirvModule.Parse(bytes).Instructions;
     }
 
+    private static void Reject(SpirvModule module)
+    {
+        Assert.False(SpirvModuleNormalizer.TryNormalize(module.ToBytes(), out var bytes));
+        Assert.Empty(bytes);
+    }
+
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(1u)] // OpTypeVoid
+    [InlineData(4u)] // OpLabel
+    [InlineData(90u)] // absent
+    [InlineData(256u)] // outside the bound
+    public void EveryEntryMustReferenceALiveFunction(uint id)
+    {
+        var m = Module();
+        Global(m, OpEntryPoint, 0, id, 0x62);
+        Reject(m);
+    }
+
+    [Fact]
+    public void EntryCannotSurviveRemovalOfItsFunction()
+    {
+        var m = Module();
+        m.Instructions.RemoveAll(i => i.OpCode is OpFunction or OpLabel or Return or OpFunctionEnd);
+        Reject(m);
+    }
+
+    [Fact]
+    public void AFunctionDeclarationWithoutABodyCannotBeAnEntry()
+    {
+        var m = Module();
+        m.Instructions.RemoveAll(i => i.OpCode is OpLabel or Return);
+        Reject(m);
+    }
+
+    [Fact]
+    public void EntryOutsideThePrefixCannotBypassFunctionValidation()
+    {
+        var m = Module();
+        Add(m, OpEntryPoint, 0, 90, 0x62);
+        Reject(m);
+    }
+
     [Fact]
     public void RemovesOnlyNopsOutsideFunctions()
     {
@@ -180,6 +223,126 @@ public sealed class SpirvModuleNormalizerTests
         Assert.Equal(OpNoLine, ops[ops.FindIndex(i => i.OpCode == OpConstantNull) - 1].OpCode);
         Assert.Equal(new ushort[] { OpString, OpSource, OpSourceContinued, OpName, OpModuleProcessed },
             ops.Skip(3).Take(5).Select(i => i.OpCode));
+    }
+
+    [Fact]
+    public void MarkersCannotSkipPrefixSectionsOrRemovedTargets()
+    {
+        var m = Module();
+        m.Instructions.Single(i => i.OpCode == OpEntryPoint)[1] = 4; // Fragment
+        Global(m, OpExtension, SpirvLiteral.BytesToWords("SPV_KHR_storage_buffer_storage_class\0\0\0\0"u8));
+        Global(m, OpExtInstImport, 8, 0x4c534c47, 0x6474732e, 0x3035342e, 0); // GLSL.std.450
+        Global(m, OpExecutionMode, 3, 7);
+        Global(m, OpString, 19, 0x61);
+        Global(m, OpSource, 2, 450, 19, 0x61);
+        Global(m, OpSourceContinued, 0x62);
+        Global(m, OpName, 3, 0x66);
+        Global(m, OpModuleProcessed, 0x61);
+        Global(m, OpDecorationGroup, 20);
+        Global(m, OpDecorate, 20, 0);
+        Global(m, OpGroupDecorate, 20, 9);
+        Global(m, OpTypeInt, 5, 32, 0);
+        Global(m, OpConstant, 5, 9, 10);
+        Check(m);
+
+        // One target in every section before declarations, plus two targets
+        // that would disappear during pruning. Only the marker is invalid.
+        var targets = m.Instructions.TakeWhile(i => i.OpCode != OpTypeVoid).ToList();
+        Global(m, OpName, 90, 0x62);
+        Global(m, OpNop);
+        targets.AddRange(m.Instructions.Where(i => i.OpCode == OpNop || i.OpCode == OpName && i[1] == 90));
+        foreach (var target in targets)
+        foreach (ushort marker in new[] { OpLine, OpNoLine })
+        {
+            var line = m.CreateInstruction(marker, marker == OpLine
+                ? [MakeInstructionWord(OpLine, 4), 19, 1, 2] : [MakeInstructionWord(OpNoLine, 1)]);
+            m.Instructions.Insert(m.Instructions.IndexOf(target), line);
+            Assert.False(SpirvModuleNormalizer.TryNormalize(m.ToBytes(), out _), $"Accepted {marker} before {target.OpCode}");
+            m.Instructions.Remove(line);
+        }
+    }
+
+    [Fact]
+    public void ConsecutiveMarkersStayWithDeclarationAndFirstFunction()
+    {
+        var m = Module();
+        Global(m, OpString, 19, 0x61);
+        Global(m, OpLine, 19, 1, 2);
+        Global(m, OpNoLine);
+        Global(m, OpTypeVector, 6, 5, 4);
+        Global(m, OpTypeFloat, 5, 32);
+        Global(m, OpNoLine);
+        Global(m, OpLine, 19, 3, 4);
+        var ops = Check(m);
+        Assert.Equal(new ushort[] { OpTypeFloat, OpLine, OpNoLine, OpTypeVector, OpNoLine, OpLine, OpFunction },
+            ops.SkipWhile(i => i.OpCode != OpTypeFloat).Take(7).Select(i => i.OpCode));
+    }
+
+    [Theory]
+    [InlineData(OpLine)]
+    [InlineData(OpNoLine)]
+    public void LibraryCannotEndWithAnUnattachedMarker(ushort marker)
+    {
+        var m = Module();
+        m.Instructions.RemoveAll(i => i.OpCode is OpEntryPoint or OpFunction or OpLabel or Return or OpFunctionEnd);
+        Add(m, OpCapability, 5);
+        Add(m, OpString, 19, 0x61);
+        Add(m, marker, marker == OpLine ? [19, 1, 2] : []);
+        Reject(m);
+    }
+
+    [Theory]
+    [InlineData(OpLine)]
+    [InlineData(OpNoLine)]
+    public void MarkerAfterFunctionEndNeedsAnotherFunction(ushort marker)
+    {
+        var m = Module();
+        Global(m, OpString, 19, 0x61);
+        Add(m, marker, marker == OpLine ? [19, 1, 2] : []);
+        Reject(m);
+        Add(m, OpFunction, 1, 5, 0, 2);
+        Add(m, OpLabel, 6);
+        Add(m, Return);
+        Add(m, OpFunctionEnd);
+        var ops = Check(m);
+        Assert.Equal(marker, ops[ops.FindLastIndex(i => i.OpCode == OpFunction) - 1].OpCode);
+    }
+
+    [Theory]
+    [InlineData(OpLine, 1u, 2u)]
+    [InlineData(OpLine, 1u, 2u, 3u)] // type instead of file
+    [InlineData(OpLine, 90u, 2u, 3u)]
+    [InlineData(OpNoLine, 1u)]
+    public void RejectsMalformedPrefixMarkers(ushort marker, params uint[] operands)
+    {
+        var m = Module();
+        Global(m, marker, operands);
+        Reject(m);
+    }
+
+    [Theory]
+    [InlineData(ushort.MaxValue)]
+    [InlineData((ushort)SpvOperandLayoutOpcode.OpTypeCooperativeMatrixKHR)]
+    [InlineData((ushort)SpvOperandLayoutOpcode.OpTypeCooperativeMatrixNV)]
+    [InlineData((ushort)SpvOperandLayoutOpcode.OpConstantCompositeReplicateEXT)]
+    public void UnknownDeclarationGrammarCannotBeSorted(ushort opcode)
+    {
+        var m = Module();
+        Global(m, opcode, 5, 6, 7, 8, 9);
+        // Even an extension with a known result type could have untracked ID operands.
+        if (opcode == (ushort)SpvOperandLayoutOpcode.OpConstantCompositeReplicateEXT)
+            Global(m, OpTypeInt, 5, 32, 0);
+        Reject(m);
+    }
+
+    [Fact]
+    public void UnknownSpecializationOpcodeCannotAssumeIdOperands()
+    {
+        var m = Module();
+        Global(m, OpTypeInt, 5, 32, 0);
+        Global(m, OpConstant, 5, 6, 1);
+        Global(m, OpSpecConstantOp, 5, 7, ushort.MaxValue, 6);
+        Reject(m);
     }
 
     [Fact]
