@@ -294,6 +294,75 @@ public sealed class StereoBufferTests
         if (expectedMask.HasValue) Assert.Equal(2u, slot.DynamicIndexId);
     }
 
+    [Theory]
+    [InlineData(24, 50, false, 0u)]
+    [InlineData(25, 51, true, 3u)]
+    [InlineData(26, 60, false, null)]
+    [InlineData(27, 51, true, null)]
+    public void AlignedMaskAfterShiftRecoversStereoMatrix(uint slot, uint model, bool reverse, uint? lane)
+    {
+        var symbols = Stereo();
+        symbols.BufferBindingParameters = [new("UnityStereoGlobals", 0)];
+        var result = Emit(FlatVertex(slot, indexed: true, mask: 4, lane: lane,
+            shiftBeforeMask: 2, reverseMask: reverse), symbols, model);
+        Assert.Contains("using serialized size 1088 bytes (68 registers)", result.StructuringLog);
+        Assert.Matches(@"cbuffer UnityStereoGlobals : register\(b0(?:, space0)?\)", result.SourceCode);
+        Assert.Matches(@"column_major float4x4 unity_StereoMatrixVP\[2u?\] : packoffset\(c24\)", result.SourceCode);
+        Assert.DoesNotContain("4096", result.SourceCode);
+        var module = SpirvModule.Parse(result.FinalSpirv!);
+        var constants = ConstantValueMap.Build(module);
+        var definitions = ResultIdTable.Build(module);
+        var chains = module.Instructions.Where(i => i.OpCode == OpAccessChain).ToList();
+        Assert.Equal(lane.HasValue ? 1 : 4, chains.Count);
+        foreach (var chain in chains)
+        {
+            var eye = definitions.DefinitionOf(chain[5])!;
+            Assert.Equal(OpBitwiseAnd, eye.OpCode);
+            Assert.Equal(22u, eye[3]);
+            Assert.Equal(1u, constants.IdToValue[eye[4]]);
+            Assert.Equal(slot - 24, constants.IdToValue[chain[7]]);
+            if (lane.HasValue) Assert.Equal(lane.Value, constants.IdToValue[chain[6]]);
+        }
+    }
+
+    [Theory]
+    [InlineData(2, 5, false, false)] // low bits set
+    [InlineData(2, 4, true, false)]  // variable shift
+    [InlineData(2, 4, false, true)]  // variable mask
+    [InlineData(31, 0x80000000u, false, false)]
+    [InlineData(32, 4, false, false)]
+    public void UnprovenShiftMasksDoNotEstablishMatrixStride(uint bits, uint mask, bool variableShift, bool variableMask)
+    {
+        var module = SpirvModule.Parse(FlatVertex(24, indexed: true, mask: mask, shiftBeforeMask: bits));
+        if (variableShift) module.Instructions.Single(i => i.OpCode == OpShiftLeftLogical)[4] = 22;
+        if (variableMask) module.Instructions.Single(i => i.OpCode == OpBitwiseAnd)[4] = 22;
+        Assert.True(SlotExpressionDecomposer.TryParse(24, ConstantValueMap.Build(module),
+            ResultIdTable.Build(module), out var slot));
+        Assert.Equal(1, slot.DynamicIndexStride);
+        Assert.Null(slot.IndexMask);
+    }
+
+    [Fact]
+    public void NonUInt32ShiftMaskDoesNotEstablishMatrixStride()
+    {
+        var module = SpirvModule.Parse(FlatVertex(24, indexed: true, mask: 4, shiftBeforeMask: 2));
+        module.Instructions.Single(i => i.OpCode == OpTypeInt)[3] = 1;
+        Assert.True(SlotExpressionDecomposer.TryParse(24, ConstantValueMap.Build(module),
+            ResultIdTable.Build(module), out var slot));
+        Assert.Null(slot.IndexMask);
+        Assert.Equal(1, slot.DynamicIndexStride);
+    }
+
+    [Fact]
+    public void ShiftMaskSpanningFourElementsCannotIndexTwoMatrices()
+    {
+        var symbols = Stereo();
+        symbols.BufferBindingParameters = [new("UnityStereoGlobals", 0)];
+        var result = Emit(FlatVertex(24, indexed: true, mask: 12, shiftBeforeMask: 2), symbols);
+        Assert.Contains("rewrite validation failed", result.StructuringLog);
+        Assert.DoesNotContain("float4x4 unity_StereoMatrixVP", result.SourceCode);
+    }
+
     [Fact]
     public void BitfieldSpanningFourElementsCannotIndexTwoMatrices()
     {
@@ -795,7 +864,7 @@ public sealed class StereoBufferTests
     // Give every buffer a separate type unless explicitly testing a shared wrapper.
     private static byte[] FlatVertex(uint slot = 0, bool indexed = false, uint? mask = null,
         uint blocks = 1, bool shared = false, uint stride = 1, uint? lane = null,
-        uint? secondSlot = null, string? cast = null)
+        uint? secondSlot = null, string? cast = null, uint? shiftBeforeMask = null, bool reverseMask = false)
     {
         var words = new List<uint> { SpirvModule.MagicNumber, 0x10000, 0, 100, 0 };
         void Op(ushort code, params uint[] args)
@@ -831,6 +900,7 @@ public sealed class StereoBufferTests
         Op(OpConstant, 5, 9, mask ?? 0);
         if (stride != 1) Op(OpConstant, 5, 14, stride);
         if (secondSlot.HasValue) Op(OpConstant, 5, 15, secondSlot.Value);
+        if (shiftBeforeMask.HasValue) Op(OpConstant, 5, 29, shiftBeforeMask.Value);
         if (cast != null) Op(OpTypeInt, 16, 32, 1);
         Op(OpTypeArray, 10, 4, 7);
         Op(OpTypePointer, 11, StorageClass.Uniform, 4);
@@ -859,8 +929,17 @@ public sealed class StereoBufferTests
         else if (indexed)
         {
             Op(OpLoad, 5, 22, 18);
-            if (mask.HasValue) Op(OpBitwiseAnd, 5, 23, 22, 9);
-            uint index = mask.HasValue ? 23u : 22u;
+            uint index = 22;
+            if (shiftBeforeMask.HasValue)
+            {
+                Op(OpShiftLeftLogical, 5, 27, index, 29);
+                index = 27;
+            }
+            if (mask.HasValue)
+            {
+                Op(OpBitwiseAnd, 5, 23, reverseMask ? 9 : index, reverseMask ? index : 9);
+                index = 23;
+            }
             if (stride != 1)
             {
                 Op(OpIMul, 5, 25, index, 14);

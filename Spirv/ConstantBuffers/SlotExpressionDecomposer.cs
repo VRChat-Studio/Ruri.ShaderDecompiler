@@ -118,8 +118,7 @@ internal static class SlotExpressionDecomposer
         // BFI(base, value, shift, width) replaces the field, including any
         // nonzero bits of base inside it. Never index by the unmasked value.
         if (opCode == SpvOpCode.OpBitFieldInsert && definition.WordCount == 7
-            && definitions.TryGetDefinition(definition[1], out var type)
-            && type.OpCode == SpvOpCode.OpTypeInt && type.WordCount == 4 && type[2] == 32 && type[3] == 0
+            && IsUInt32(definitions, definition[1])
             && constants.TryGetValue(definition[3], out uint baseValue) && baseValue <= int.MaxValue
             && constants.TryGetValue(definition[5], out uint bit) && bit <= 30
             && constants.TryGetValue(definition[6], out uint width) && width > 0 && width <= 31 - bit)
@@ -225,15 +224,41 @@ internal static class SlotExpressionDecomposer
             // dynamic*dynamic or an oversized stride: fall through.
         }
 
-        term = opCode == SpvOpCode.OpBitwiseAnd && definition.WordCount == 5
-            && TryMaskOperands(definition, constants, out _, out uint bound)
-            ? new Term(valueId, bound)
-            : new Term(valueId, IsOpaque: opCode is not (SpvOpCode.OpLoad or SpvOpCode.OpPhi) || definition.WordCount < 4
+        if (opCode == SpvOpCode.OpBitwiseAnd && definition.WordCount == 5
+            && TryMaskOperands(definition, constants, out uint value, out uint bound))
+        {
+            // FXC also spells a strided field as (x << k) & M. Move an aligned
+            // mask onto x so the index bound and the register stride stay distinct.
+            uint maskId = definition[3] == value ? definition[4] : definition[3];
+            if (bound is > 0 and <= int.MaxValue && IsUInt32(definitions, definition[1])
+                && definitions.DefinitionOf(maskId) is { WordCount: 4 } literalMask && literalMask[1] == definition[1]
+                && definitions.DefinitionOf(value) is { OpCode: SpvOpCode.OpShiftLeftLogical, WordCount: 5 } leftShift
+                && leftShift[1] == definition[1]
+                && definitions.DefinitionOf(leftShift[3]) is { WordCount: >= 3 } source && source[1] == definition[1]
+                && definitions.DefinitionOf(leftShift[4]) is { WordCount: 4 } amount && IsInt32(definitions, amount[1])
+                && constants.TryGetValue(leftShift[4], out uint bits) && bits is > 0 and <= 30
+                && (bound & ((1u << (int)bits) - 1)) == 0)
+            {
+                uint indexMask = bound >> (int)bits;
+                term = new Term(leftShift[3], indexMask, indexMask);
+                dynamicStride = 1 << (int)bits;
+                return true;
+            }
+            term = new Term(valueId, bound);
+        }
+        else
+        {
+            term = new Term(valueId, IsOpaque: opCode is not (SpvOpCode.OpLoad or SpvOpCode.OpPhi) || definition.WordCount < 4
                 || !IsInt32(definitions, definition[1]));
+        }
         dynamicStride = 1;
         constantOffset = 0;
         return true;
     }
+
+    private static bool IsUInt32(ResultIdTable definitions, uint typeId)
+        => definitions.DefinitionOf(typeId) is { OpCode: SpvOpCode.OpTypeInt, WordCount: 4 } type
+            && type[2] == 32 && type[3] == 0;
 
     internal static bool IsInt32(ResultIdTable definitions, uint typeId)
         => definitions.TryGetDefinition(typeId, out var type) && type.OpCode == SpvOpCode.OpTypeInt
