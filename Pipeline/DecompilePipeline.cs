@@ -361,6 +361,8 @@ internal sealed class DecompilePipeline
 
     private string Emit(byte[] spirv, SerializedProgramData symbols, EmissionPlan plan, byte[]? dxbc)
     {
+        if (dxbc is not null && plan.Language == EmitLanguage.Hlsl)
+            spirv = LegacyDx11UnityIdentifierNaming.ApplyForEmission(spirv);
         spirv = HlslStructTypeNaming.Disambiguate(spirv, plan.FlattenedBlocks);
         byte[] emitSpirv = spirv;
         // SM 50 already folds this before capturing snapshots. HLSL targets below SM 6
