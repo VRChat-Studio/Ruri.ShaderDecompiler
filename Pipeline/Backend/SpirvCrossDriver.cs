@@ -36,6 +36,8 @@ internal sealed unsafe class SpirvCrossDriver
 
     public string? LastFailure { get; private set; }
 
+    internal Action<ReadOnlySpan<byte>>? EmissionObserver { get; set; }
+
     internal void ResetDiagnostics() => LastFailure = null;
 
     public string? Emit(ReadOnlySpan<byte> spirv, EmissionPlan plan)
@@ -59,6 +61,10 @@ internal sealed unsafe class SpirvCrossDriver
                 return null;
             }
 
+            // All emission-only lowerings, including the tessellation carrier, meet here.
+            // Leave malformed input intact so SPIRV-Cross supplies its native diagnostic.
+            if (SpirvModuleNormalizer.TryNormalize(spirv, out var normalized)) spirv = normalized;
+            EmissionObserver?.Invoke(spirv);
             ParsedIr* parsed;
             fixed (byte* words = spirv)
             {

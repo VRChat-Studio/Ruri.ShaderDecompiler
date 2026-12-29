@@ -120,7 +120,7 @@ public sealed partial class StereoBufferTests
         Assert.Equal(1u << 28, path.Slot.RegisterModulus);
 
         var symbols = Vectors("Lights", 256, new VectorParameter("Colors", ShaderParamType.Float, 128, 8, 4));
-        var result = Emit(module.ToBytes(), symbols);
+        var result = EmitValidated(module.ToBytes(), symbols);
         Assert.Contains("using serialized size 256 bytes", result.StructuringLog);
         Assert.Matches(@"float4 Colors\[8u?\] : packoffset\(c8\)", result.SourceCode);
         var rewritten = SpirvModule.Parse(result.FinalSpirv!);

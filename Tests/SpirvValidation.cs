@@ -1,15 +1,30 @@
+using Ruri.ShaderTools.Pipeline;
 using Xunit;
 
 namespace Ruri.ShaderTools.Tests;
 
 internal static class SpirvValidation
 {
+    // Observe the bytes at the native call, including changes that never enter FinalSpirv.
+    internal static DecompileResult RunWithEmission(byte[] binary, DecompileOptions options, out byte[] emission)
+    {
+        var observed = new List<byte[]>();
+        var pipeline = new DecompilePipeline { EmissionObserver = bytes => observed.Add(bytes.ToArray()) };
+        var result = pipeline.Run(binary, options);
+        Assert.True(observed.Count == 1, result.ErrorMessage ?? $"Expected one emission, saw {observed.Count}.");
+        emission = observed[0];
+        AssertValid(emission, "SPIRV-Cross emission");
+        if (options.KeepIntermediates) AssertCapturedStages(result);
+        return result;
+    }
+
     internal static void AssertCapturedStages(DecompileResult result)
     {
         AssertValid(result.SpirvAfterFrontend, nameof(result.SpirvAfterFrontend));
         AssertValid(result.SpirvAfterStructuring, nameof(result.SpirvAfterStructuring));
         AssertValid(result.SpirvAfterSymbolInjection, nameof(result.SpirvAfterSymbolInjection));
         AssertValid(result.FinalSpirv, nameof(result.FinalSpirv));
+        Assert.Equal(result.SpirvAfterSymbolInjection, result.FinalSpirv);
     }
 
     internal static void AssertValid(byte[]? bytes, string stage)
