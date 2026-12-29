@@ -22,8 +22,8 @@ internal sealed record SlotExpression
     public uint DynamicIndexId { get; init; }
     public int DynamicIndexStride { get; init; }
 
-    // A bitfield insert needs an explicit mask on the unshifted source.
-    // An existing AND already implements its mask and only supplies a bound.
+    // A bitfield insert or masked shift needs a mask on the unshifted source.
+    // A retained AND already implements its mask and only supplies a bound.
     public uint? IndexMask { get; init; }
     public uint? IndexMaximum { get; init; }
 
@@ -42,12 +42,14 @@ internal sealed record SlotExpression
 internal sealed class FlatAccessPath
 {
     public uint RegisterId { get; init; }
+    public uint ComponentId { get; init; }
     public SlotExpression Slot { get; set; } = new();
     public List<int> ExtraIndices { get; set; } = new();
 
     public FlatAccessPath Clone() => new()
     {
         RegisterId = RegisterId,
+        ComponentId = ComponentId,
         Slot = Slot,
         ExtraIndices = new List<int>(ExtraIndices),
     };

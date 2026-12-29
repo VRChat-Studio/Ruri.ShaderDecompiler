@@ -356,6 +356,8 @@ public sealed class StereoBufferTests
         var definitions = ResultIdTable.Build(module);
         var chains = module.Instructions.Where(i => i.OpCode == OpAccessChain).ToList();
         Assert.Equal(lane.HasValue ? 1 : 4, chains.Count);
+        Assert.DoesNotContain(module.Instructions, i => i.OpCode is OpShiftLeftLogical or OpIAdd);
+        Assert.Null(definitions.DefinitionOf(23)); // original register mask
         foreach (var chain in chains)
         {
             var eye = definitions.DefinitionOf(chain[5])!;
@@ -414,6 +416,69 @@ public sealed class StereoBufferTests
         var result = Emit(module.ToBytes(), Stereo());
         Assert.Contains("rewrite validation failed", result.StructuringLog);
         Assert.DoesNotContain("float4x4 unity_StereoMatrixVP", result.SourceCode);
+    }
+
+    [Fact]
+    public void DeadSiblingOffsetsDoNotKeepSharedMatrixBitfieldAlive()
+    {
+        var module = SpirvModule.Parse(Emit(VertexDxbc, Stereo()).SpirvAfterFrontend!);
+        var insert = module.Instructions.Single(i => i.OpCode == OpBitFieldInsert);
+        var types = new SpirvTypeInterner(module);
+        var offsets = module.Instructions.Where(i => i.OpCode == OpIAdd && i[3] == insert[2]).ToList();
+        Assert.Equal(4, offsets.Count);
+        offsets[0][4] = types.InternUIntConstant(8);
+        // The frontend produced four unused offsets in addition to the real reads.
+        for (uint offset = 8; offset < 12; offset++)
+        {
+            var unused = module.CreateInstruction(OpIAdd, [MakeInstructionWord(OpIAdd, 5),
+                insert[1], module.AllocateId(), insert[2], types.InternUIntConstant(offset)]);
+            module.Instructions.Insert(module.Instructions.IndexOf(insert) + 1, unused);
+        }
+        var symbols = Stereo();
+        var stereo = symbols.ConstantBufferParameters[0];
+        stereo.MatrixParameters = [.. stereo.MatrixParameters, new("unity_StereoMatrixV", ShaderParamType.Float, 128, 2, 4, 4)];
+        var result = Emit(module.ToBytes(), symbols);
+        Assert.Contains("unity_StereoMatrixV[", result.SourceCode);
+        Assert.Contains("unity_StereoMatrixVP[", result.SourceCode);
+        Assert.DoesNotContain("spvBitfieldInsert", result.SourceCode);
+        var ops = SpirvModule.Parse(result.FinalSpirv!).Instructions;
+        Assert.DoesNotContain(ops, i => i.OpCode is OpBitFieldInsert or OpIAdd);
+        Assert.DoesNotContain(ops.TakeWhile(i => i.OpCode != OpFunction), i => i.OpCode == OpNop);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SplitRegisterAndComponentRetireOnlyUnannotatedAddressArithmetic(bool named)
+    {
+        var module = SpirvModule.Parse(FlatVertex(24, indexed: true, mask: 4, shiftBeforeMask: 2));
+        var types = new SpirvTypeInterner(module);
+        uint three = types.InternUIntConstant(3);
+        uint pointer = types.InternUniformPointer(3);
+        var chain = module.Instructions.Single(i => i.OpCode == OpAccessChain);
+        var load = module.Instructions.Single(i => i.OpCode == OpLoad && i[3] == chain[2]);
+        // j = register << 2. The scalar vectorizer splits j into j >> 2 and j & 3.
+        var split = new List<SpirvInstruction>();
+        void Binary(ushort op, uint id, uint left, uint right) => split.Add(module.CreateInstruction(op,
+            [MakeInstructionWord(op, 5), 5, id, left, right]));
+        Binary(OpShiftLeftLogical, 31, 24, 29);
+        Binary(OpShiftRightLogical, 32, 31, 29);
+        Binary(OpBitwiseAnd, 33, 31, three);
+        Binary(OpIAdd, 34, 22, three); // unrelated unused computation
+        module.Instructions.InsertRange(module.Instructions.IndexOf(chain), split);
+        chain.SetWords([MakeInstructionWord(OpAccessChain, 7), pointer, 60, 50, 6, 32, 33]);
+        load.SetWords([MakeInstructionWord(OpLoad, 4), 3, 35, 60]);
+        module.Instructions.Insert(module.Instructions.IndexOf(load) + 1, module.CreateInstruction(OpCompositeConstruct,
+            [MakeInstructionWord(OpCompositeConstruct, 7), 4, 70, 35, 35, 35, 35]));
+        if (named) module.InsertDebugNames([SpirvDebugNames.CreateName(module, 33, "lane")]);
+        var symbols = Stereo();
+        symbols.BufferBindingParameters = [new("UnityStereoGlobals", 0)];
+        var result = Emit(module.ToBytes(), symbols);
+        var definitions = ResultIdTable.Build(SpirvModule.Parse(result.FinalSpirv!));
+        Assert.Null(definitions.DefinitionOf(32));
+        Assert.Equal(named, definitions.DefinitionOf(33) != null);
+        Assert.Equal(named, definitions.DefinitionOf(31) != null);
+        Assert.NotNull(definitions.DefinitionOf(34));
     }
 
     [Fact]

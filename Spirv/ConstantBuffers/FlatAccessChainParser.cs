@@ -76,7 +76,13 @@ internal static class FlatAccessChainParser
             extraIndices.Add(component.ConstantRegisterOffset);
         }
 
-        accessPath = new FlatAccessPath { RegisterId = instruction[slotIndex], Slot = slot, ExtraIndices = extraIndices };
+        accessPath = new FlatAccessPath
+        {
+            RegisterId = instruction[slotIndex],
+            ComponentId = extraIndices.Count == 1 ? instruction[slotIndex + 1] : 0,
+            Slot = slot,
+            ExtraIndices = extraIndices,
+        };
         return true;
     }
 }
