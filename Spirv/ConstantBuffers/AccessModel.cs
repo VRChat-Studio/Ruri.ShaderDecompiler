@@ -22,10 +22,14 @@ internal sealed record SlotExpression
     public uint DynamicIndexId { get; init; }
     public int DynamicIndexStride { get; init; }
 
-    // A bitfield insert needs an explicit mask on the unshifted source.
-    // An existing AND already implements its mask and only supplies a bound.
+    // A bitfield insert or masked shift needs a mask on the unshifted source.
+    // A retained AND already implements its mask and only supplies a bound.
     public uint? IndexMask { get; init; }
     public uint? IndexMaximum { get; init; }
+
+    // A logical byte/scalar conversion truncates the entire register expression.
+    // Its period says nothing about the range of the original SSA index.
+    public uint? RegisterModulus { get; init; }
 
     public bool IsOpaque { get; init; }
     public bool IsStatic => DynamicIndexId == 0;
@@ -42,12 +46,14 @@ internal sealed record SlotExpression
 internal sealed class FlatAccessPath
 {
     public uint RegisterId { get; init; }
+    public uint ComponentId { get; init; }
     public SlotExpression Slot { get; set; } = new();
     public List<int> ExtraIndices { get; set; } = new();
 
     public FlatAccessPath Clone() => new()
     {
         RegisterId = RegisterId,
+        ComponentId = ComponentId,
         Slot = Slot,
         ExtraIndices = new List<int>(ExtraIndices),
     };
@@ -86,7 +92,7 @@ internal readonly record struct MatrixColumnRead(uint ScalarTypeId, int Lanes, u
 /// An element index no id holds yet: <c>(DynamicIndexId &amp; Mask) * Multiplier + Addend</c>, standing at <see cref="Position"/> of
 /// the translation's indices. A flat access can stride over an array in whole multiples of its element -- eight registers
 /// per light into a float4 array -- so the element it reaches is the dynamic index scaled, plus the elements the constant
-/// part skips. Both constants are among those declared up front, so building the index mints none.
+/// part skips. For modular addresses the mask applies to the result instead.
 /// </summary>
 internal readonly record struct DerivedIndex(
     int Position,
@@ -95,7 +101,8 @@ internal readonly record struct DerivedIndex(
     int Multiplier,
     uint MultiplierConstantId,
     int Addend,
-    uint AddendConstantId);
+    uint AddendConstantId,
+    bool MaskResult);
 
 /// <summary>
 /// An access chain the retarget stage has taken ownership of.

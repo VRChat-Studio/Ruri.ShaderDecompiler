@@ -53,6 +53,10 @@ internal sealed class BlockRewritePlan
     // Only the extracts of these registers can be addressed directly.
     public HashSet<uint> ComponentReads { get; } = new();
 
+    // Nonzero only after admission has proved that every chain can be
+    // replaced by a call with its original physical register index.
+    public uint RegisterReaderId { get; set; }
+
     public uint NewStructTypeId { get; set; }
     public uint NewPointerTypeId { get; set; }
 

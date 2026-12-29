@@ -3,10 +3,8 @@ using Ruri.ShaderTools.Spirv;
 namespace Ruri.ShaderTools.Spirv.ConstantBuffers;
 
 /// <summary>
-/// Builds a translation's derived element index right before the chain that uses it: optional mask, multiply, then
-/// <c>+ addend</c>, each step only when it changes the value, in the dynamic index's own integer type. The dynamic index is
-/// defined ahead of the chain it fed and the constants are module-level, so both instructions dominate the chain they are
-/// placed in front of.
+/// Builds the element index immediately before the chain in canonical uint32 arithmetic.
+/// A recovered bitfield masks the input. An address conversion truncates the result.
 /// </summary>
 internal static class DerivedIndexEmitter
 {
@@ -24,40 +22,43 @@ internal static class DerivedIndexEmitter
         uint value = derived.DynamicIndexId;
         int inserted = 0;
 
-        if (derived.MaskConstantId != 0)
+        // Index constants are declared as uint32. Canonicalise signed terms and
+        // duplicate integer declarations before applying any derived operation,
+        // otherwise SPIR-V sees mixed operand types in OpIAdd/OpIMul/OpBitwiseAnd.
+        uint uintType = context.Types.UIntTypeId;
+        if (uintType == 0)
+            throw new InvalidOperationException("derived index emission requires a uint32 type");
+        if (typeId != uintType)
         {
-            uint masked = context.Module.AllocateId();
-            instructions.Insert(position + inserted, context.Module.CreateInstruction(SpvOpCode.OpBitwiseAnd,
+            if (!SlotExpressionDecomposer.IsInt32(context.Definitions, typeId))
+                throw new InvalidOperationException($"derived index over %{derived.DynamicIndexId} is not a 32-bit integer");
+            uint casted = context.Module.AllocateId();
+            instructions.Insert(position + inserted, context.Module.CreateInstruction(SpvOpCode.OpBitcast,
             [
-                SpvOpCode.MakeInstructionWord(SpvOpCode.OpBitwiseAnd, 5), typeId, masked, value, derived.MaskConstantId,
+                SpvOpCode.MakeInstructionWord(SpvOpCode.OpBitcast, 4), uintType, casted, value,
             ]));
             inserted++;
-            value = masked;
+            value = casted;
+            typeId = uintType;
         }
 
-        if (derived.Multiplier != 1)
-        {
-            uint product = context.Module.AllocateId();
-            instructions.Insert(position + inserted, context.Module.CreateInstruction(SpvOpCode.OpIMul,
-            [
-                SpvOpCode.MakeInstructionWord(SpvOpCode.OpIMul, 5), typeId, product, value, derived.MultiplierConstantId,
-            ]));
-            inserted++;
-            value = product;
-        }
-
-        if (derived.Addend != 0)
-        {
-            uint sum = context.Module.AllocateId();
-            instructions.Insert(position + inserted, context.Module.CreateInstruction(SpvOpCode.OpIAdd,
-            [
-                SpvOpCode.MakeInstructionWord(SpvOpCode.OpIAdd, 5), typeId, sum, value, derived.AddendConstantId,
-            ]));
-            inserted++;
-            value = sum;
-        }
+        if (derived.MaskConstantId != 0 && !derived.MaskResult) Apply(SpvOpCode.OpBitwiseAnd, derived.MaskConstantId);
+        if (derived.Multiplier != 1) Apply(SpvOpCode.OpIMul, derived.MultiplierConstantId);
+        if (derived.Addend != 0) Apply(SpvOpCode.OpIAdd, derived.AddendConstantId);
+        if (derived.MaskResult) Apply(SpvOpCode.OpBitwiseAnd, derived.MaskConstantId);
 
         translation.Indices[derived.Position] = value;
         return inserted;
+
+        void Apply(ushort opcode, uint constant)
+        {
+            uint result = context.Module.AllocateId();
+            instructions.Insert(position + inserted, context.Module.CreateInstruction(opcode,
+            [
+                SpvOpCode.MakeInstructionWord(opcode, 5), typeId, result, value, constant,
+            ]));
+            inserted++;
+            value = result;
+        }
     }
 }

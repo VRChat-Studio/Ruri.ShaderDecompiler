@@ -104,7 +104,7 @@ internal sealed class DecompilePipeline
             EmissionPlan plan = BuildPlan(language, entry, shaderModel, frontend.InputSignature, options.VertexInputs, flattened);
             // Vulkan draw indices include their base. Preserve that
             // representation in the snapshots and undo it only for DXBC HLSL.
-            byte[] emission = format == ShaderBinaryFormat.Dxbc && shaderModel == 50
+            byte[] emission = format == ShaderBinaryFormat.Dxbc
                 && language == EmitLanguage.Hlsl && entry.Stage == PipelineStage.Vertex
                 ? LegacyDx11DrawIdLowering.Apply(injected, binary)
                 : injected;
@@ -361,6 +361,8 @@ internal sealed class DecompilePipeline
 
     private string Emit(byte[] spirv, SerializedProgramData symbols, EmissionPlan plan, byte[]? dxbc)
     {
+        if (dxbc is not null && plan.Language == EmitLanguage.Hlsl)
+            spirv = LegacyDx11UnityIdentifierNaming.ApplyForEmission(spirv);
         spirv = HlslStructTypeNaming.Disambiguate(spirv, plan.FlattenedBlocks);
         byte[] emitSpirv = spirv;
         // SM 50 already folds this before capturing snapshots. HLSL targets below SM 6

@@ -86,14 +86,23 @@ internal static class AccessRetargetStage
                 continue;
             }
 
-            if (!planByVariable.TryGetValue(instruction[3], out BlockRewritePlan? plan)
-                || !FlatAccessChainParser.TryParse(instruction, context.Constants, context.Definitions, out FlatAccessPath path))
-            {
-                continue;
-            }
+            if (!planByVariable.TryGetValue(instruction[3], out BlockRewritePlan? plan)) continue;
 
+            FlatAccessPath path;
             AccessTranslation? translation = null;
-            if (!plan.ComponentReads.Contains(instruction[2]))
+            if (plan.RegisterReaderId != 0)
+            {
+                path = new FlatAccessPath
+                {
+                    RegisterId = instruction[5],
+                    ComponentId = instruction.WordCount == 7 ? instruction[6] : 0,
+                };
+            }
+            else if (!FlatAccessChainParser.TryParse(instruction, context.Constants, context.Definitions, out path))
+            {
+                throw new InvalidOperationException("Admitted constant-buffer access no longer parses.");
+            }
+            else if (!plan.ComponentReads.Contains(instruction[2]))
             {
                 translation = AccessTranslator.Translate(plan.Layout, path, context.Constants)
                     ?? throw new InvalidOperationException("Admitted constant-buffer access no longer translates.");
@@ -115,6 +124,12 @@ internal static class AccessRetargetStage
 
         context.RetargetedChains = retargeted;
         context.UniformPointerTypes = pointerTypes;
+
+        // Append the readers only after the walk. Their typed chains already
+        // index the new block and must never enter the flat-access parser.
+        foreach (var plan in planByVariable.Values)
+            if (plan.RegisterReaderId != 0) PhysicalRegisterReader.Emit(context, plan);
+        if (context.Plans.Any(p => p.RegisterReaderId != 0)) BufferDeclarations.PrepareReaders(context);
     }
 
     private static void EnsurePointerType(StructuringContext context, Dictionary<uint, uint> cache, uint typeId)

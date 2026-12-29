@@ -44,7 +44,8 @@ internal static class AccessTranslator
                 if (element.Mask is uint mask && !constants.TryGetId(mask, out maskId)
                     || !constants.TryGetId((uint)element.Multiplier, out uint multiplierId)
                     || !constants.TryGetId((uint)element.Addend, out uint addendId)) return null;
-                derived = new DerivedIndex(1, indexId, maskId, element.Multiplier, multiplierId, element.Addend, addendId);
+                derived = new DerivedIndex(1, indexId, maskId, element.Multiplier, multiplierId, element.Addend, addendId,
+                    MaskResult: path.Slot.RegisterModulus.HasValue);
             }
             indices.Insert(1, indexId);
         }
@@ -78,7 +79,7 @@ internal static class AccessTranslator
             ElementIndex? dynamic = null;
             if (!slot.IsStatic)
             {
-                if (!TryElementIndex(slot, member, local, validateExtent, out var element)) continue;
+                if (!TryElementIndex(slot, member, local, layout.RequiredRegisterCount, validateExtent, out var element)) continue;
                 dynamic = element;
                 local %= ElementStride(member.Shape);
             }
@@ -97,7 +98,7 @@ internal static class AccessTranslator
         _ => 1,
     };
 
-    private static bool TryElementIndex(SlotExpression slot, BlockMemberLayout member, int local,
+    private static bool TryElementIndex(SlotExpression slot, BlockMemberLayout member, int local, int registers,
         bool validateExtent, out ElementIndex element)
     {
         element = default;
@@ -123,7 +124,29 @@ internal static class AccessTranslator
             // bound. Each chain must establish this independently.
             return false;
         }
-        element = new ElementIndex(multiplier, addend, slot.IndexMask);
+        uint? mask = slot.IndexMask;
+        if (slot.RegisterModulus is uint modulus)
+        {
+            // A wrap must preserve the column within the element. If S divides
+            // the register period M, the member-relative element for an in-array
+            // read is (multiplier*x + addend) mod (M/S).
+            if (member.IsSynthesized || shape.Kind == MemberShapeKind.Struct || modulus % stride != 0)
+                return false;
+
+            // Only a unit index inherits the authored array contract. For other
+            // steps, every reachable in-buffer register must belong to this array.
+            // gcd(dynamic stride, M) is its lowest set bit since M is a power of two.
+            if (multiplier != 1 || addend != 0)
+            {
+                int step = slot.DynamicIndexStride & -slot.DynamicIndexStride;
+                int first = slot.ConstantRegisterOffset % step;
+                int last = first + (registers - 1 - first) / step * step;
+                if (first < member.RegisterOffset || last >= member.RegisterOffset + member.RegisterCount)
+                    return false;
+            }
+            mask = modulus / (uint)stride - 1;
+        }
+        element = new ElementIndex(multiplier, addend, mask);
         return true;
     }
 

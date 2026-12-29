@@ -66,6 +66,63 @@ internal static class SlotExpressionDecomposer
         return true;
     }
 
+    // Only the terminal conversion of a flat access can carry a modulus into
+    // layout resolution. General arithmetic must still pass CanShiftRight.
+    public static bool TryParseRegister(uint registerId, uint componentId, ConstantValueMap constants,
+        ResultIdTable definitions, out SlotExpression expression, out int? splitLane)
+    {
+        splitLane = null;
+        if (!TryParse(registerId, constants, definitions, out expression)) return false;
+        if (!expression.IsOpaque || !TryAddressShift(registerId, out uint source, out int bits)) return true;
+
+        // DXBC sometimes converts bytes to scalar indices before the vectorizer
+        // splits the scalar into (j >> 2, j & 3). Combine consecutive shifts only.
+        uint scalar = source;
+        bool scalarSplit = bits == 2;
+        if (scalarSplit && TryAddressShift(source, out uint bytes, out int inner) && inner == 2)
+        {
+            source = bytes;
+            bits += inner;
+        }
+
+        // ((stride*x + offset) mod 2^32) >> k is affine modulo 2^(32-k)
+        // if 2^k divides stride. Never retry a failed bound or sign proof.
+        if (!TryDecompose(definitions, constants, source, out Term term, out int stride, out int offset)
+            || term.Id == 0 || term.IsOpaque || term.Maximum.HasValue || term.Mask.HasValue
+            || offset < 0 || stride <= 0 || stride % (1 << bits) != 0) return true;
+
+        expression = new SlotExpression
+        {
+            DynamicIndexId = term.Id,
+            DynamicIndexStride = stride >> bits,
+            ConstantRegisterOffset = offset >> bits,
+            RegisterModulus = 1u << (32 - bits),
+        };
+
+        // The low two bits of this exact scalar SSA value come entirely from
+        // the offset, even if the byte address wrapped. Either AND order works.
+        if (scalarSplit && componentId != 0
+            && definitions.DefinitionOf(componentId) is { OpCode: SpvOpCode.OpBitwiseAnd, WordCount: 5 } lane
+            && IsInt32(definitions, lane[1])
+            && TryMaskOperands(lane, constants, out uint masked, out uint mask) && masked == scalar && mask == 3)
+            splitLane = (offset >> (bits - 2)) & 3;
+        return true;
+
+        bool TryAddressShift(uint id, out uint input, out int amount)
+        {
+            input = 0;
+            amount = 0;
+            if (definitions.DefinitionOf(id) is not { OpCode: SpvOpCode.OpShiftRightLogical, WordCount: 5 } shift
+                || !IsInt32(definitions, shift[1])
+                || definitions.DefinitionOf(shift[3]) is not { WordCount: >= 3 } operand || !IsInt32(definitions, operand[1])
+                || definitions.DefinitionOf(shift[4]) is not { OpCode: SpvOpCode.OpConstant, WordCount: 4 } literal
+                || !IsInt32(definitions, literal[1]) || literal[3] is not (2 or 4)) return false;
+            input = shift[3];
+            amount = (int)literal[3];
+            return true;
+        }
+    }
+
     private static bool TryDecompose(
         ResultIdTable definitions,
         ConstantValueMap constants,
@@ -118,8 +175,7 @@ internal static class SlotExpressionDecomposer
         // BFI(base, value, shift, width) replaces the field, including any
         // nonzero bits of base inside it. Never index by the unmasked value.
         if (opCode == SpvOpCode.OpBitFieldInsert && definition.WordCount == 7
-            && definitions.TryGetDefinition(definition[1], out var type)
-            && type.OpCode == SpvOpCode.OpTypeInt && type.WordCount == 4 && type[2] == 32 && type[3] == 0
+            && IsUInt32(definitions, definition[1])
             && constants.TryGetValue(definition[3], out uint baseValue) && baseValue <= int.MaxValue
             && constants.TryGetValue(definition[5], out uint bit) && bit <= 30
             && constants.TryGetValue(definition[6], out uint width) && width > 0 && width <= 31 - bit)
@@ -170,14 +226,12 @@ internal static class SlotExpressionDecomposer
         }
 
         // Byte addressing: `(i * 16 + base) >> 2` is a float index and `>> 2` of that
-        // is the register. Shifting right by k is exact on the affine form only when
-        // the stride is a multiple of 2^k — then the dynamic term never carries into
-        // the bits being dropped.
+        // is the register. Divisibility protects the low bits. The upper bound
+        // also has to exclude wraparound (and sign extension for arithmetic shifts).
         if ((opCode == SpvOpCode.OpShiftRightLogical || opCode == SpvOpCode.OpShiftRightArithmetic) && definition.WordCount >= 5
-            && constants.TryGetValue(definition[4], out uint shift) && shift <= 30
+            && IsInt32(definitions, definition[1]) && constants.TryGetValue(definition[4], out uint shift) && shift <= 30
             && TryDecompose(definitions, constants, definition[3], out Term shiftedIndex, out int shiftedStride, out int shiftedOffset)
-            && shiftedOffset >= 0
-            && (shiftedIndex.Id == 0 || (shiftedStride > 0 && shiftedStride % (1 << (int)shift) == 0)))
+            && CanShiftRight(shiftedIndex, shiftedStride, shiftedOffset, shift, opCode))
         {
             term = shiftedIndex;
             dynamicStride = shiftedIndex.Id == 0 ? 0 : shiftedStride >> (int)shift;
@@ -225,19 +279,55 @@ internal static class SlotExpressionDecomposer
             // dynamic*dynamic or an oversized stride: fall through.
         }
 
-        term = opCode == SpvOpCode.OpBitwiseAnd && definition.WordCount == 5
-            && TryMaskOperands(definition, constants, out _, out uint bound)
-            ? new Term(valueId, bound)
-            : new Term(valueId, IsOpaque: opCode is not (SpvOpCode.OpLoad or SpvOpCode.OpPhi) || definition.WordCount < 4
+        if (opCode == SpvOpCode.OpBitwiseAnd && definition.WordCount == 5
+            && TryMaskOperands(definition, constants, out uint value, out uint bound))
+        {
+            // FXC also spells a strided field as (x << k) & M. Move an aligned
+            // mask onto x so the index bound and the register stride stay distinct.
+            uint maskId = definition[3] == value ? definition[4] : definition[3];
+            if (bound is > 0 and <= int.MaxValue && IsUInt32(definitions, definition[1])
+                && definitions.DefinitionOf(maskId) is { WordCount: 4 } literalMask && literalMask[1] == definition[1]
+                && definitions.DefinitionOf(value) is { OpCode: SpvOpCode.OpShiftLeftLogical, WordCount: 5 } leftShift
+                && leftShift[1] == definition[1]
+                && definitions.DefinitionOf(leftShift[3]) is { WordCount: >= 3 } source && source[1] == definition[1]
+                && definitions.DefinitionOf(leftShift[4]) is { WordCount: 4 } amount && IsInt32(definitions, amount[1])
+                && constants.TryGetValue(leftShift[4], out uint bits) && bits is > 0 and <= 30
+                && (bound & ((1u << (int)bits) - 1)) == 0)
+            {
+                uint indexMask = bound >> (int)bits;
+                term = new Term(leftShift[3], indexMask, indexMask);
+                dynamicStride = 1 << (int)bits;
+                return true;
+            }
+            term = new Term(valueId, bound);
+        }
+        else
+        {
+            term = new Term(valueId, IsOpaque: opCode is not (SpvOpCode.OpLoad or SpvOpCode.OpPhi) || definition.WordCount < 4
                 || !IsInt32(definitions, definition[1]));
+        }
         dynamicStride = 1;
         constantOffset = 0;
         return true;
     }
 
+    internal static bool IsUInt32(ResultIdTable definitions, uint typeId)
+        => definitions.DefinitionOf(typeId) is { OpCode: SpvOpCode.OpTypeInt, WordCount: 4 } type
+            && type[2] == 32 && type[3] == 0;
+
     internal static bool IsInt32(ResultIdTable definitions, uint typeId)
         => definitions.TryGetDefinition(typeId, out var type) && type.OpCode == SpvOpCode.OpTypeInt
             && type.WordCount == 4 && type[2] == 32 && type[3] <= 1;
+
+    private static bool CanShiftRight(Term term, int stride, int offset, uint shift, ushort opCode)
+    {
+        if (offset < 0) return false;
+        if (term.Id == 0 || shift == 0) return true;
+        if (stride <= 0 || stride % (1 << (int)shift) != 0 || term.Maximum is not uint maximum)
+            return false;
+        long limit = opCode == SpvOpCode.OpShiftRightArithmetic ? int.MaxValue : uint.MaxValue;
+        return (long)maximum * stride + offset <= limit;
+    }
 
     private static bool Disjoint(Term term, int stride, int offset, uint literal)
     {

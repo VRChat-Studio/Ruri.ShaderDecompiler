@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Ruri.ShaderTools.Pipeline.Naming;
 using Ruri.ShaderTools.Spirv;
+using Ruri.ShaderTools.Spirv.ConstantBuffers;
 using Ruri.ShaderTools.Spirv.Interstage;
 using Ruri.ShaderTools.Spirv.SymbolInjection;
 using Silk.NET.SPIRV;
@@ -197,7 +198,7 @@ internal static class HlslGeometrySystemInputs
         Plan? plan = needsPlan ? new Plan(inputs.Values.ToArray(), invocations,
             GeometryVertexInput.Analyze(module, entryId, inputTypes, definitions, inputs.Keys),
             inputTypes.Count == inputs.Count) : null;
-        OrderBufferArrays(module, definitions);
+        BufferDeclarations.Order(module, id => definitions.GetValueOrDefault(id));
 
         // Share a pointer declaration for equal scalar types, before the first use.
         var privatePointers = new Dictionary<uint, uint>();
@@ -271,70 +272,6 @@ internal static class HlslGeometrySystemInputs
             case OpFunction: return false; // Function Control is a literal.
             // A retired pointer cannot be the source of even a well-typed load.
             default: return HasUnsupportedUse(i, id, 0);
-        }
-    }
-
-    // Emit each declaration at its first use. An array can already precede
-    // the struct while its length constant still follows both declarations.
-    private static void OrderBufferArrays(SpirvModule module, Dictionary<uint, SpirvInstruction> definitions)
-    {
-        var ordered = new List<SpirvInstruction>(module.Instructions.Count);
-        var emitted = new HashSet<SpirvInstruction>();
-        var visiting = new HashSet<SpirvInstruction>();
-        // Function bodies cannot contain declarations that need sorting.
-        int end = module.Instructions.FindIndex(i => i.OpCode == OpFunction);
-        for (int index = 0; index < end; index++)
-        {
-            var inst = module.Instructions[index];
-            if (inst.OpCode is OpTypeArray or OpTypeStruct or OpTypeVector or OpTypeMatrix or OpConstant or OpSpecConstant)
-                EmitType(inst);
-            else if (emitted.Add(inst))
-                ordered.Add(inst);
-        }
-        if (ordered.Count != end)
-            throw new InvalidOperationException("Buffer type dependency outside the declaration section.");
-        for (int index = 0; index < end; index++) module.Instructions[index] = ordered[index];
-
-        void Dependency(uint id)
-        {
-            if (!definitions.TryGetValue(id, out var dependency))
-                throw new InvalidOperationException($"Undefined buffer dependency %{id}.");
-            EmitType(dependency);
-        }
-
-        void EmitType(SpirvInstruction type)
-        {
-            if (emitted.Contains(type)) return;
-            if (!visiting.Add(type) || visiting.Count > 256)
-                throw new InvalidOperationException("Cyclic or excessively nested buffer type dependency.");
-            switch (type.OpCode)
-            {
-                case OpTypeStruct:
-                    foreach (uint member in type.Words[2..])
-                    {
-                        // Forward pointer declarations can legally break a recursive struct cycle.
-                        if (definitions.GetValueOrDefault(member)?.OpCode != OpTypePointer) Dependency(member);
-                    }
-                    break;
-                case OpTypeArray when type.WordCount == 4:
-                    Dependency(type[2]);
-                    Dependency(type[3]);
-                    break;
-                case OpTypeVector or OpTypeMatrix when type.WordCount == 4:
-                    Dependency(type[2]);
-                    break;
-                case OpConstant or OpSpecConstant when type.WordCount >= 4:
-                    Dependency(type[1]);
-                    break;
-                case OpTypeFloat when type.WordCount is 3 or 4:
-                case OpTypeInt when type.WordCount == 4:
-                case OpTypeBool when type.WordCount == 2:
-                    break;
-                default: throw new InvalidOperationException("Malformed or unsupported forward buffer type dependency.");
-            }
-            visiting.Remove(type);
-            emitted.Add(type);
-            ordered.Add(type);
         }
     }
 
@@ -434,7 +371,7 @@ internal static class HlslGeometrySystemInputs
 
     // Preserve offsets for edits to the original text, including CRLF and
     // comments between attributes. Ignore apparent declarations in literals.
-    internal static string Mask(string source)
+    internal static string Mask(string source, bool lineDirectivesOnly = false)
     {
         char[] mask = source.ToCharArray();
         for (int i = 0; i < source.Length;)
@@ -473,7 +410,14 @@ internal static class HlslGeometrySystemInputs
             int end = start;
             while (end < mask.Length && mask[end] is not ('\r' or '\n')) end++;
             var line = mask.AsSpan(start, end - start);
-            if (continued || line.TrimStart().StartsWith("#"))
+            // The linker must still see other directives during interface-use
+            // checks. Recognize #line only after masking multiline comments.
+            if (lineDirectivesOnly)
+            {
+                if (Regex.IsMatch(line, @"\A[ \t]*#[ \t]*line[ \t]+[0-9]+[ \t]*\z"))
+                    line.Fill(' ');
+            }
+            else if (continued || line.TrimStart().StartsWith("#"))
             {
                 continued = line.EndsWith("\\");
                 line.Fill(' ');
@@ -512,9 +456,28 @@ internal static class HlslGeometrySystemInputs
                 throw new InvalidOperationException("Geometry system parameter name collision.");
         }
 
-        // Walk the entire attribute list backwards, independent of order and line breaks.
-        int start = entry.Index;
-        bool hasMax = false, hasInstance = false;
+        var (start, _, instances) = ReadAttributes(mask, entry.Index, plan.Invocations ?? 1);
+        GeometryVertexInput.ValidateParameters(mask, entry, plan.Topology, plan.Stripped);
+        string restored = GeometryVertexInput.Restore(source, mask, dxbc, plan.Inputs.Any(i => i.Primitive), plan.Stripped);
+        int shift = restored.Length - source.Length; // The definition always precedes main.
+
+        string newline = source.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+        int body = entry.Index + entry.Length;
+        string assignments = string.Concat(plan.Inputs.Select(i => $"{newline}    {i.SentinelName} = {i.Value};"));
+        string arguments = string.Concat(plan.Inputs.Select(i => $", {i.ParameterType} {i.ParameterName} : {i.Semantic}"));
+        string updated = restored.Insert(body + shift, assignments).Insert(parameters.Index + parameters.Length + shift, arguments);
+        return !instances.HasValue && plan.Invocations is uint count
+            && (count > 1 || plan.Inputs.Any(i => !i.Primitive))
+            ? updated.Insert(start + shift, $"[instance({count})]{newline}")
+            : updated;
+    }
+
+    // Walk the entire attribute list backwards, independent of order and line breaks.
+    // Only the emitter has a SPIR-V invocation count to compare against.
+    internal static (int Start, uint MaxVertices, uint? Instances) ReadAttributes(
+        string mask, int start, uint? expectedInvocations = null)
+    {
+        uint? max = null, instances = null;
         while (true)
         {
             var prefix = mask.AsSpan(0, start).TrimEnd();
@@ -528,30 +491,19 @@ internal static class HlslGeometrySystemInputs
                 throw new InvalidOperationException("Malformed geometry attribute.");
             if (attribute.Groups[1].Value.Equals("instance", StringComparison.OrdinalIgnoreCase))
             {
-                if (hasInstance || count > 32 || count != (plan.Invocations ?? 1))
+                if (instances.HasValue || count > 32)
+                    throw new InvalidOperationException($"Duplicate or out-of-range [instance({count})].");
+                if (expectedInvocations.HasValue && count != expectedInvocations)
                     throw new InvalidOperationException($"Duplicate or conflicting [instance({count})] for SPIR-V Invocations.");
-                hasInstance = true;
+                instances = count;
             }
             else
             {
-                if (hasMax) throw new InvalidOperationException("Duplicate geometry maxvertexcount.");
-                hasMax = true;
+                if (max.HasValue) throw new InvalidOperationException("Duplicate geometry maxvertexcount.");
+                max = count;
             }
         }
-        if (!hasMax) throw new InvalidOperationException("Missing geometry maxvertexcount.");
-        GeometryVertexInput.ValidateParameters(mask, entry, plan.Topology, plan.Stripped);
-        string restored = GeometryVertexInput.Restore(source, mask, dxbc, plan.Inputs.Any(i => i.Primitive), plan.Stripped);
-        int shift = restored.Length - source.Length; // The definition always precedes main.
-
-        string newline = source.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
-        int body = entry.Index + entry.Length;
-        string assignments = string.Concat(plan.Inputs.Select(i => $"{newline}    {i.SentinelName} = {i.Value};"));
-        string arguments = string.Concat(plan.Inputs.Select(i => $", {i.ParameterType} {i.ParameterName} : {i.Semantic}"));
-        string updated = restored.Insert(body + shift, assignments).Insert(parameters.Index + parameters.Length + shift, arguments);
-        return !hasInstance && plan.Invocations is uint instances
-            && (instances > 1 || plan.Inputs.Any(i => !i.Primitive))
-            ? updated.Insert(start + shift, $"[instance({instances})]{newline}")
-            : updated;
+        return (start, max ?? throw new InvalidOperationException("Missing geometry maxvertexcount."), instances);
     }
 
     internal static bool AtTopLevel(string mask, int index)

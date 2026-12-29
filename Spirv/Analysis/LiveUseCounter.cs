@@ -73,7 +73,7 @@ internal sealed class LiveUseCounter
         {
             if ((resultIdIndex.HasValue && slot == resultIdIndex.Value)
                 || (resultTypeIndex.HasValue && slot == resultTypeIndex.Value)
-                || IsLiteralOperandSlot(opCode, slot))
+                || IsNonDataOperand(instruction, slot))
             {
                 continue;
             }
@@ -134,8 +134,17 @@ internal sealed class LiveUseCounter
     // data-flow ops where only SOME post-result slots are literal.
     //
     // Layouts cross-checked against the SPIR-V 1.x core grammar.
-    private static bool IsLiteralOperandSlot(ushort opCode, int slot)
+    private static bool IsNonDataOperand(SpirvInstruction instruction, int slot)
     {
+        ushort opCode = instruction.OpCode;
+        if (opCode == (ushort)SpvOperandLayoutOpcode.OpSpecConstantOp)
+        {
+            // The embedded operation has an extra literal opcode before its
+            // operands. Apply the same index rules as for a normal instruction.
+            if (slot == 3) return true;
+            opCode = (ushort)instruction[3];
+            slot--;
+        }
         return opCode switch
         {
             // OpExtInst: [h, type, result, set-id, instruction-enum-lit, ids…]
@@ -150,17 +159,11 @@ internal sealed class LiveUseCounter
             // OpCompositeInsert: [h, type, result, value, composite, idx-lits…]
             SpvOpCode.OpCompositeInsert => slot >= 5,
 
-            // ⚠ PRESERVED QUIRK — behaviour-compatible, deliberately not "fixed".
-            // This entry is labelled OpSwitch in the original scanner but the
-            // number it matches is 250 = OpBranchConditional
-            // ([h, condition, true-lbl, false-lbl, weight-lits…]), not 251.
-            // Correcting it would change which ids count as live and therefore
-            // which instructions the prune retires — an output change, which the
-            // byte-equivalence contract forbids. It is provably inert either way:
-            // the prune only ever asks about pointer-typed access-chain / load /
-            // bitcast results, which can never appear as a branch label or a
-            // switch case literal. Fix it behind a fixture diff, not here.
-            SpvOpCode.OpBranchConditional => slot >= 3,
+            // Only the condition/selector is a data dependency. Everything
+            // else is a label, branch weight or one- or two-word case literal.
+            SpvOpCode.OpBranchConditional or SpvOpCode.OpSwitch => slot > 1,
+            SpvOpCode.OpVariable or SpvOpCode.OpFunction => slot == 3,
+            (ushort)SpvOperandLayoutOpcode.OpArrayLength => slot == 4,
 
             // OpTypeInt: [h, result, width-lit, signedness-lit]. A 64-bit type's
             // width literal collides with any SSA id that happens to be 64 —

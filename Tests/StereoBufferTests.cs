@@ -8,7 +8,7 @@ using static Ruri.ShaderTools.Spirv.SpvOpCode;
 
 namespace Ruri.ShaderTools.Tests;
 
-public sealed class StereoBufferTests
+public sealed partial class StereoBufferTests
 {
     // FXC /T vs_5_0 /Qstrip_reflect /Qstrip_debug. Keep the actual dynamicIndexed
     // declaration and bfi instruction even on machines without the Windows SDK.
@@ -83,6 +83,51 @@ public sealed class StereoBufferTests
             && i[2] == Decoration.ArrayStride && i[3] == 64);
         Assert.Contains(module.Instructions, i => i.OpCode == OpMemberDecorate && i[1] == block.StructType
             && i[2] == 1 && i[3] == Decoration.MatrixStride && i[4] == 16);
+    }
+
+    [Theory]
+    [InlineData(50)]
+    [InlineData(51)]
+    public void UniformEyeDxbcRecoversBothScalarAndVectorViewsOfStereoGlobals(uint model)
+    {
+        // Minimal vs_5_0 reproduction of the VertexLit aliasing pattern.
+        // r = asuint(cb4[0].x) << 2
+        // position = cb3[r+8] * cb3[r+16].yyyy + cb3[r+24]
+        var dxbc = Convert.FromBase64String("""
+            RFhCQwAAAAAAAAAAAAAAAAAAAAABAAAAOAEAAAMAAAAsAAAAPAAAAHAAAABJU0dOCAAAAAAAAAAIAAAAT1NHTiwA
+            AAABAAAACAAAACAAAAAAAAAAAQAAAAMAAAAAAAAADwAAAFNWX1BPU0lUSU9OAFNIRVjAAAAAUAABADAAAABZCAAE
+            Ro4gAAMAAAAgAAAAWQAABEaOIAAEAAAAAQAAAGcAAATyIBAAAAAAAAEAAABoAAACAgAAACkAAAgSABAAAAAAAAqA
+            IAAEAAAAAAAAAAFAAAACAAAAOAAADfIAEAABAAAARo4gBgMAAAAIAAAACgAQAAAAAABWhSAGAwAAABAAAAAKABAA
+            AAAAAAAAAAryIBAAAAAAAEYOEAABAAAARo4gBgMAAAAYAAAACgAQAAAAAAA+AAAB
+            """);
+        var symbols = Stereo();
+        symbols.BufferBindingParameters.Add(new("UnityStereoEyeIndex", 4));
+        symbols.ConstantBufferParameters.Add(new("UnityStereoEyeIndex", [],
+            [new("unity_StereoEyeIndex", ShaderParamType.Int, 0, 1)], [], 16));
+        symbols.ConstantBufferParameters[0].MatrixParameters =
+        [
+            new("unity_StereoMatrixV", ShaderParamType.Float, 128, 2, 4, 4),
+            new("unity_StereoMatrixInvV", ShaderParamType.Float, 256, 2, 4, 4),
+            .. symbols.ConstantBufferParameters[0].MatrixParameters,
+        ];
+
+        var result = Emit(dxbc, symbols, model);
+        Assert.Contains("[UnityStereoGlobals] using serialized size 1088 bytes (68 registers)", result.StructuringLog);
+        Assert.Contains("int unity_StereoEyeIndex : packoffset(c0)", result.SourceCode);
+        Assert.DoesNotContain("4096", result.SourceCode);
+        var module = SpirvModule.Parse(result.FinalSpirv!);
+        var layout = ModuleLayout.Read(module);
+        var stereo = Assert.Single(layout.Blocks, b => b.Binding == 3);
+        var members = layout.MembersOf(stereo.StructType);
+        Assert.Equal(new uint?[] { 0, 128, 256, 384, 512 }, members.Select(m => m.Offset));
+        var constants = ConstantValueMap.Build(module);
+        var defs = ResultIdTable.Build(module);
+        Assert.Equal(new uint[] { 8, 2, 2, 2, 36 },
+            members.Select(m => constants.IdToValue[defs.DefinitionOf(m.Type)![3]]));
+        foreach (var (matrix, slot) in new[] { ("V", 8), ("InvV", 16), ("VP", 24) })
+            Assert.Matches($@"column_major float4x4 unity_StereoMatrix{matrix}\[2u?\] : packoffset\(c{slot}\)", result.SourceCode);
+        Assert.Contains(module.Instructions, i => i.OpCode == OpBitwiseAnd && constants.IdToValue[i[4]] == 0x03ffffff);
+        Assert.DoesNotContain(module.Instructions, i => i.OpCode == OpShiftRightLogical);
     }
 
     [Theory]
@@ -165,15 +210,57 @@ public sealed class StereoBufferTests
         Assert.Equal(new uint[] { 0, 1, 2 }, read.Words[6..].ToArray().Select(id => constants.IdToValue[id]));
     }
 
-    [Fact]
-    public void NativeSpirvAndOtherTargetsKeepBaseInstance()
+    [Theory]
+    [InlineData(50)]
+    [InlineData(51)]
+    [InlineData(60)]
+    public void DxbcDrawIdsAreLoweredOnlyForEmission(uint model)
     {
-        var frontend = Emit(VertexDxbc, Stereo()).SpirvAfterFrontend!;
-        foreach (var result in new[] { Emit(frontend, Stereo()), Emit(VertexDxbc, Stereo(), 51) })
+        var result = Emit(VertexDxbc, Stereo(), model);
+        Assert.Contains(": SV_InstanceID", result.SourceCode);
+        Assert.DoesNotContain("SPIRV_Cross_VertexInfo", result.SourceCode);
+        Assert.DoesNotContain("BaseInstance", result.SourceCode);
+        Assert.Equal(result.SpirvAfterSymbolInjection, result.FinalSpirv);
+        var module = SpirvModule.Parse(result.FinalSpirv!);
+        Assert.Contains(module.Instructions, i => i.OpCode == OpDecorate && i[2] == Decoration.BuiltIn
+            && i[3] == (uint)Silk.NET.SPIRV.BuiltIn.BaseInstance);
+        Assert.Contains(module.Instructions, i => i.OpCode == OpISub);
+
+        var native = Emit(result.SpirvAfterFrontend!, Stereo(), model);
+        Assert.Contains("SPIRV_Cross_VertexInfo", native.SourceCode);
+        Assert.Contains(" - uint(gl_BaseInstance", native.SourceCode);
+    }
+
+    [Fact]
+    public void DefaultOptionsLowerAutoDetectedDxbcDrawIds()
+    {
+        using var decompiler = new ShaderDecompiler();
+        var result = decompiler.Decompile(VertexDxbc, new DecompileOptions());
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.Contains(": SV_InstanceID", result.SourceCode);
+        Assert.DoesNotContain("SPIRV_Cross_VertexInfo", result.SourceCode);
+        Assert.DoesNotContain("BaseInstance", result.SourceCode);
+    }
+
+    [Fact]
+    public void VertexIndexCompensationUsesTheVertexSignatureAndLeavesItsInputIntact()
+    {
+        var dxbc = VertexDxbc.ToArray();
+        int input = dxbc.AsSpan().IndexOf("ISGN"u8) + 8 + 8;
+        dxbc[input + 8] = 6; // D3D_NAME_VERTEX_ID
+        "SV_VertexID\0"u8.CopyTo(dxbc.AsSpan(dxbc.AsSpan().IndexOf("SV_InstanceID"u8)));
+        var module = SpirvModule.Parse(Emit(VertexDxbc, Stereo()).SpirvAfterFrontend!);
+        foreach (var i in module.Instructions.Where(i => i.OpCode == OpDecorate && i[2] == Decoration.BuiltIn))
         {
-            Assert.Contains("SPIRV_Cross_VertexInfo", result.SourceCode);
-            Assert.Contains(" - uint(gl_BaseInstance", result.SourceCode);
+            if (i[3] == (uint)Silk.NET.SPIRV.BuiltIn.InstanceIndex) i[3] = (uint)Silk.NET.SPIRV.BuiltIn.VertexIndex;
+            if (i[3] == (uint)Silk.NET.SPIRV.BuiltIn.BaseInstance) i[3] = (uint)Silk.NET.SPIRV.BuiltIn.BaseVertex;
         }
+        byte[] original = module.ToBytes();
+        var lowered = SpirvModule.Parse(LegacyDx11DrawIdLowering.Apply(original, dxbc));
+        Assert.Equal(module.ToBytes(), original);
+        Assert.DoesNotContain(lowered.Instructions, i => i.OpCode == OpISub);
+        Assert.DoesNotContain(lowered.Instructions, i => i.OpCode == OpDecorate && i[2] == Decoration.BuiltIn
+            && i[3] == (uint)Silk.NET.SPIRV.BuiltIn.BaseVertex);
     }
 
     [Theory]
@@ -294,6 +381,77 @@ public sealed class StereoBufferTests
         if (expectedMask.HasValue) Assert.Equal(2u, slot.DynamicIndexId);
     }
 
+    [Theory]
+    [InlineData(24, 50, false, 0u)]
+    [InlineData(25, 51, true, 3u)]
+    [InlineData(26, 60, false, null)]
+    [InlineData(27, 51, true, null)]
+    public void AlignedMaskAfterShiftRecoversStereoMatrix(uint slot, uint model, bool reverse, uint? lane)
+    {
+        var symbols = Stereo();
+        symbols.BufferBindingParameters = [new("UnityStereoGlobals", 0)];
+        var result = Emit(FlatVertex(slot, indexed: true, mask: 4, lane: lane,
+            shiftBeforeMask: 2, reverseMask: reverse), symbols, model);
+        Assert.Contains("using serialized size 1088 bytes (68 registers)", result.StructuringLog);
+        Assert.Matches(@"cbuffer UnityStereoGlobals : register\(b0(?:, space0)?\)", result.SourceCode);
+        Assert.Matches(@"column_major float4x4 unity_StereoMatrixVP\[2u?\] : packoffset\(c24\)", result.SourceCode);
+        Assert.DoesNotContain("4096", result.SourceCode);
+        var module = SpirvModule.Parse(result.FinalSpirv!);
+        var constants = ConstantValueMap.Build(module);
+        var definitions = ResultIdTable.Build(module);
+        var chains = module.Instructions.Where(i => i.OpCode == OpAccessChain).ToList();
+        Assert.Equal(lane.HasValue ? 1 : 4, chains.Count);
+        Assert.DoesNotContain(module.Instructions, i => i.OpCode is OpShiftLeftLogical or OpIAdd);
+        Assert.Null(definitions.DefinitionOf(23)); // original register mask
+        foreach (var chain in chains)
+        {
+            var eye = definitions.DefinitionOf(chain[5])!;
+            Assert.Equal(OpBitwiseAnd, eye.OpCode);
+            Assert.Equal(22u, eye[3]);
+            Assert.Equal(1u, constants.IdToValue[eye[4]]);
+            Assert.Equal(slot - 24, constants.IdToValue[chain[7]]);
+            if (lane.HasValue) Assert.Equal(lane.Value, constants.IdToValue[chain[6]]);
+        }
+    }
+
+    [Theory]
+    [InlineData(2, 5, false, false)] // low bits set
+    [InlineData(2, 4, true, false)]  // variable shift
+    [InlineData(2, 4, false, true)]  // variable mask
+    [InlineData(31, 0x80000000u, false, false)]
+    [InlineData(32, 4, false, false)]
+    public void UnprovenShiftMasksDoNotEstablishMatrixStride(uint bits, uint mask, bool variableShift, bool variableMask)
+    {
+        var module = SpirvModule.Parse(FlatVertex(24, indexed: true, mask: mask, shiftBeforeMask: bits));
+        if (variableShift) module.Instructions.Single(i => i.OpCode == OpShiftLeftLogical)[4] = 22;
+        if (variableMask) module.Instructions.Single(i => i.OpCode == OpBitwiseAnd)[4] = 22;
+        Assert.True(SlotExpressionDecomposer.TryParse(24, ConstantValueMap.Build(module),
+            ResultIdTable.Build(module), out var slot));
+        Assert.Equal(1, slot.DynamicIndexStride);
+        Assert.Null(slot.IndexMask);
+    }
+
+    [Fact]
+    public void NonUInt32ShiftMaskDoesNotEstablishMatrixStride()
+    {
+        var module = SpirvModule.Parse(FlatVertex(24, indexed: true, mask: 4, shiftBeforeMask: 2));
+        module.Instructions.Single(i => i.OpCode == OpTypeInt)[3] = 1;
+        Assert.True(SlotExpressionDecomposer.TryParse(24, ConstantValueMap.Build(module),
+            ResultIdTable.Build(module), out var slot));
+        Assert.Null(slot.IndexMask);
+        Assert.Equal(1, slot.DynamicIndexStride);
+    }
+
+    [Fact]
+    public void ShiftMaskSpanningFourElementsCannotIndexTwoMatrices()
+    {
+        var symbols = Stereo();
+        symbols.BufferBindingParameters = [new("UnityStereoGlobals", 0)];
+        var result = Emit(FlatVertex(24, indexed: true, mask: 12, shiftBeforeMask: 2), symbols);
+        Assert.Contains("rewrite validation failed", result.StructuringLog);
+        Assert.DoesNotContain("float4x4 unity_StereoMatrixVP", result.SourceCode);
+    }
+
     [Fact]
     public void BitfieldSpanningFourElementsCannotIndexTwoMatrices()
     {
@@ -303,6 +461,69 @@ public sealed class StereoBufferTests
         var result = Emit(module.ToBytes(), Stereo());
         Assert.Contains("rewrite validation failed", result.StructuringLog);
         Assert.DoesNotContain("float4x4 unity_StereoMatrixVP", result.SourceCode);
+    }
+
+    [Fact]
+    public void DeadSiblingOffsetsDoNotKeepSharedMatrixBitfieldAlive()
+    {
+        var module = SpirvModule.Parse(Emit(VertexDxbc, Stereo()).SpirvAfterFrontend!);
+        var insert = module.Instructions.Single(i => i.OpCode == OpBitFieldInsert);
+        var types = new SpirvTypeInterner(module);
+        var offsets = module.Instructions.Where(i => i.OpCode == OpIAdd && i[3] == insert[2]).ToList();
+        Assert.Equal(4, offsets.Count);
+        offsets[0][4] = types.InternUIntConstant(8);
+        // The frontend produced four unused offsets in addition to the real reads.
+        for (uint offset = 8; offset < 12; offset++)
+        {
+            var unused = module.CreateInstruction(OpIAdd, [MakeInstructionWord(OpIAdd, 5),
+                insert[1], module.AllocateId(), insert[2], types.InternUIntConstant(offset)]);
+            module.Instructions.Insert(module.Instructions.IndexOf(insert) + 1, unused);
+        }
+        var symbols = Stereo();
+        var stereo = symbols.ConstantBufferParameters[0];
+        stereo.MatrixParameters = [.. stereo.MatrixParameters, new("unity_StereoMatrixV", ShaderParamType.Float, 128, 2, 4, 4)];
+        var result = Emit(module.ToBytes(), symbols);
+        Assert.Contains("unity_StereoMatrixV[", result.SourceCode);
+        Assert.Contains("unity_StereoMatrixVP[", result.SourceCode);
+        Assert.DoesNotContain("spvBitfieldInsert", result.SourceCode);
+        var ops = SpirvModule.Parse(result.FinalSpirv!).Instructions;
+        Assert.DoesNotContain(ops, i => i.OpCode is OpBitFieldInsert or OpIAdd);
+        Assert.DoesNotContain(ops.TakeWhile(i => i.OpCode != OpFunction), i => i.OpCode == OpNop);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SplitRegisterAndComponentRetireOnlyUnannotatedAddressArithmetic(bool named)
+    {
+        var module = SpirvModule.Parse(FlatVertex(24, indexed: true, mask: 4, shiftBeforeMask: 2));
+        var types = new SpirvTypeInterner(module);
+        uint three = types.InternUIntConstant(3);
+        uint pointer = types.InternUniformPointer(3);
+        var chain = module.Instructions.Single(i => i.OpCode == OpAccessChain);
+        var load = module.Instructions.Single(i => i.OpCode == OpLoad && i[3] == chain[2]);
+        // j = register << 2. The scalar vectorizer splits j into j >> 2 and j & 3.
+        var split = new List<SpirvInstruction>();
+        void Binary(ushort op, uint id, uint left, uint right) => split.Add(module.CreateInstruction(op,
+            [MakeInstructionWord(op, 5), 5, id, left, right]));
+        Binary(OpShiftLeftLogical, 31, 24, 29);
+        Binary(OpShiftRightLogical, 32, 31, 29);
+        Binary(OpBitwiseAnd, 33, 31, three);
+        Binary(OpIAdd, 34, 22, three); // unrelated unused computation
+        module.Instructions.InsertRange(module.Instructions.IndexOf(chain), split);
+        chain.SetWords([MakeInstructionWord(OpAccessChain, 7), pointer, 60, 50, 6, 32, 33]);
+        load.SetWords([MakeInstructionWord(OpLoad, 4), 3, 35, 60]);
+        module.Instructions.Insert(module.Instructions.IndexOf(load) + 1, module.CreateInstruction(OpCompositeConstruct,
+            [MakeInstructionWord(OpCompositeConstruct, 7), 4, 70, 35, 35, 35, 35]));
+        if (named) module.InsertDebugNames([SpirvDebugNames.CreateName(module, 33, "lane")]);
+        var symbols = Stereo();
+        symbols.BufferBindingParameters = [new("UnityStereoGlobals", 0)];
+        var result = Emit(module.ToBytes(), symbols);
+        var definitions = ResultIdTable.Build(SpirvModule.Parse(result.FinalSpirv!));
+        Assert.Null(definitions.DefinitionOf(32));
+        Assert.Equal(named, definitions.DefinitionOf(33) != null);
+        Assert.Equal(named, definitions.DefinitionOf(31) != null);
+        Assert.NotNull(definitions.DefinitionOf(34));
     }
 
     [Fact]
@@ -474,7 +695,7 @@ public sealed class StereoBufferTests
         symbols.ConstantBufferParameters[0].MatrixParameters =
             [new("Transforms", ShaderParamType.Float, 384, 2, 4, 4)];
         var result = Emit(FlatVertex(slot: 24, indexed: true, stride: 4, secondSlot: 64), symbols, model);
-        Assert.Contains("Unmapped_at_1056[2u] : packoffset(c66)", result.SourceCode);
+        Assert.Matches(@"Unmapped_at_1056\[2u?\] : packoffset\(c66\)", result.SourceCode);
         var module = SpirvModule.Parse(result.FinalSpirv!);
         var reads = module.Instructions.Where(i => i.OpCode == OpAccessChain).ToArray();
         Assert.Contains(reads, i => i[5] == 22 && i.WordCount == 8);
@@ -500,7 +721,7 @@ public sealed class StereoBufferTests
     {
         var symbols = Vectors("Values", 32, new VectorParameter("Colors", ShaderParamType.Float, 0, 2, 4));
         var result = Emit(FlatVertex(slot: offset, indexed: true, stride: stride), symbols);
-        Assert.Contains("Unmapped[4094u] : packoffset(c2)", result.SourceCode);
+        Assert.Matches(@"Unmapped\[4094u?\] : packoffset\(c2\)", result.SourceCode);
     }
 
     [Theory]
@@ -527,7 +748,7 @@ public sealed class StereoBufferTests
         int length = affine ? 4 : 2;
         var symbols = Vectors("Views", length * 16, new VectorParameter("Colors", ShaderParamType.Float, 0, length, 4));
         var result = Emit(bytes, symbols);
-        if (opaque) Assert.Contains("Unmapped[4094u] : packoffset(c2)", result.SourceCode);
+        if (opaque) Assert.Matches(@"Unmapped\[4094u?\] : packoffset\(c2\)", result.SourceCode);
         else Assert.DoesNotContain("Unmapped", result.SourceCode);
         var rewritten = SpirvModule.Parse(result.FinalSpirv!);
         var read = Assert.Single(rewritten.Instructions, i => i.OpCode == OpAccessChain);
@@ -602,7 +823,7 @@ public sealed class StereoBufferTests
         var symbols = Vectors("LightVolumeUniforms", 3072, new VectorParameter("Values", ShaderParamType.Float, 0, 192, 4));
         var result = Emit(module.ToBytes(), symbols);
         if (shrinks) Assert.Contains("using serialized size 3072 bytes", result.StructuringLog);
-        else Assert.Contains("Unmapped[3904u] : packoffset(c192)", result.SourceCode);
+        else Assert.Matches(@"Unmapped\[3904u?\] : packoffset\(c192\)", result.SourceCode);
     }
 
     [Fact]
@@ -782,7 +1003,7 @@ public sealed class StereoBufferTests
         Assert.Contains("cbuffer Instances : register(b0)", result.SourceCode);
         Assert.Matches(@"type_Props Props\[2u?\] : packoffset\(c0\)", result.SourceCode);
         Assert.Contains(".Tint", result.SourceCode);
-        Assert.Contains("Unmapped[4094u] : packoffset(c2)", result.SourceCode);
+        Assert.Matches(@"Unmapped\[4094u?\] : packoffset\(c2\)", result.SourceCode);
     }
 
     private static SerializedProgramData Vectors(string name, int size, params VectorParameter[] vectors) => new()
@@ -795,7 +1016,7 @@ public sealed class StereoBufferTests
     // Give every buffer a separate type unless explicitly testing a shared wrapper.
     private static byte[] FlatVertex(uint slot = 0, bool indexed = false, uint? mask = null,
         uint blocks = 1, bool shared = false, uint stride = 1, uint? lane = null,
-        uint? secondSlot = null, string? cast = null)
+        uint? secondSlot = null, string? cast = null, uint? shiftBeforeMask = null, bool reverseMask = false)
     {
         var words = new List<uint> { SpirvModule.MagicNumber, 0x10000, 0, 100, 0 };
         void Op(ushort code, params uint[] args)
@@ -831,6 +1052,7 @@ public sealed class StereoBufferTests
         Op(OpConstant, 5, 9, mask ?? 0);
         if (stride != 1) Op(OpConstant, 5, 14, stride);
         if (secondSlot.HasValue) Op(OpConstant, 5, 15, secondSlot.Value);
+        if (shiftBeforeMask.HasValue) Op(OpConstant, 5, 29, shiftBeforeMask.Value);
         if (cast != null) Op(OpTypeInt, 16, 32, 1);
         Op(OpTypeArray, 10, 4, 7);
         Op(OpTypePointer, 11, StorageClass.Uniform, 4);
@@ -859,8 +1081,17 @@ public sealed class StereoBufferTests
         else if (indexed)
         {
             Op(OpLoad, 5, 22, 18);
-            if (mask.HasValue) Op(OpBitwiseAnd, 5, 23, 22, 9);
-            uint index = mask.HasValue ? 23u : 22u;
+            uint index = 22;
+            if (shiftBeforeMask.HasValue)
+            {
+                Op(OpShiftLeftLogical, 5, 27, index, 29);
+                index = 27;
+            }
+            if (mask.HasValue)
+            {
+                Op(OpBitwiseAnd, 5, 23, reverseMask ? 9 : index, reverseMask ? index : 9);
+                index = 23;
+            }
             if (stride != 1)
             {
                 Op(OpIMul, 5, 25, index, 14);

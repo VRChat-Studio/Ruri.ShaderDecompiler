@@ -19,7 +19,9 @@ public sealed class ResultIdTable
 
     private ResultIdTable(SpirvInstruction?[] definitions) => _definitions = definitions;
 
-    public static ResultIdTable Build(SpirvModule module)
+    public static ResultIdTable Build(SpirvModule module) => Build(module, validateIds: false);
+
+    internal static ResultIdTable Build(SpirvModule module, bool validateIds)
     {
         // The module bound is the exclusive upper limit for every legal result
         // id. Ids at or past it cannot be defined, so the array is exact.
@@ -41,6 +43,8 @@ public sealed class ResultIdTable
             }
 
             uint id = instruction[resultIndex.Value];
+            if (validateIds && (id == 0 || id >= (uint)definitions.Length || definitions[id] is not null))
+                throw new InvalidOperationException($"Duplicate or out-of-bound SPIR-V result ID %{id}.");
             if (id < (uint)definitions.Length)
             {
                 definitions[id] = instruction;
