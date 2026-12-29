@@ -1089,7 +1089,7 @@ public sealed class GeometryInvocationInputTests
         }
     }
 
-    private static byte[] Signature(params DxbcSignatureElement[] fields)
+    internal static byte[] Signature(params DxbcSignatureElement[] fields)
     {
         using var stream = new MemoryStream();
         using var writer = new BinaryWriter(stream);

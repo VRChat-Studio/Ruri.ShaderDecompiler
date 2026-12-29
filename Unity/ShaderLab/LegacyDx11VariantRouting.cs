@@ -7,7 +7,10 @@ namespace Ruri.ShaderTools.Unity.ShaderLab;
 
 public static class LegacyDx11VariantRouting
 {
-    internal sealed record StageRoute(List<ushort> Keywords, List<IGrouping<string, UnitySerializedSubProgram>> Groups, int DefaultIndex);
+    internal sealed record StageRoute(List<ushort> Keywords, CanonicalStage Rows, int DefaultIndex)
+    {
+        public List<StageRowGroup> Groups => Rows.Groups;
+    }
 
     internal static List<string> EffectiveKeywordNames(List<string> shaderNames, UnitySerializedPass pass)
     {
@@ -24,13 +27,11 @@ public static class LegacyDx11VariantRouting
         return names;
     }
 
-    internal static StageRoute BuildStage(List<UnitySerializedSubProgram> subPrograms)
+    internal static StageRoute BuildStage(UnitySerializedProgram program)
     {
-        var groups = subPrograms
-            .GroupBy(program => string.Join(",", program.KeywordIndices.OrderBy(index => index)))
-            .ToList();
-        int defaultIndex = groups.FindIndex(group => group.First().KeywordIndices.Count == 0);
-        return new(KeywordSymbols.DistinctIndices(subPrograms), groups, Math.Max(defaultIndex, 0));
+        var rows = LegacyDx11StageRowCanonicalizer.Canonicalize(program);
+        int defaultIndex = rows.Groups.FindIndex(group => group.Representative.KeywordIndices.Count == 0);
+        return new(KeywordSymbols.DistinctIndices(program.SubPrograms), rows, Math.Max(defaultIndex, 0));
     }
 
     public static bool CanCatalogStage(UnitySerializedProgram program, IReadOnlyList<string> keywordNames)
@@ -42,8 +43,8 @@ public static class LegacyDx11VariantRouting
 
     internal static Dictionary<UnitySerializedSubProgram, string>? ProveVariantFamilies(List<string> shaderNames, UnitySerializedPass pass)
     {
-        var vertex = BuildStage(pass.ProgVertex!.SubPrograms);
-        var fragment = BuildStage(pass.ProgFragment!.SubPrograms);
+        var vertex = BuildStage(pass.ProgVertex!);
+        var fragment = BuildStage(pass.ProgFragment!);
         return ProveFamilies(EffectiveKeywordNames(shaderNames, pass), vertex, fragment)?
             .SelectMany(family => family.Select(program => (Program: program, Family: family.Key)))
             .ToDictionary(pair => pair.Program, pair => pair.Family);
@@ -97,12 +98,11 @@ public static class LegacyDx11VariantRouting
         for (int i = 0; i < stages.Length; i++)
         {
             var (route, localSizes) = stages[i];
-            if (route.Groups.Count == 0 || route.Groups.Any(group => group.Count() != 1
-                || group.First().KeywordIndices.Distinct().Count() != group.First().KeywordIndices.Count))
+            if (route.Groups.Count == 0 || route.Rows.Diagnostic is not null)
                 return null;
-            string key = Projection(route.Groups[route.DefaultIndex].First());
+            string key = Projection(route.Groups[route.DefaultIndex].Representative);
             fallback ??= key;
-            var families = route.Groups.Select(group => group.First()).ToLookup(Projection, StringComparer.Ordinal);
+            var families = route.Rows.Representatives.ToLookup(Projection, StringComparer.Ordinal);
             // Missing projections must fall back together. Only the default family
             // may lack local assignments, which still select that same family.
             if (key != fallback || (i > 0 && (families.Count != result[0].Count

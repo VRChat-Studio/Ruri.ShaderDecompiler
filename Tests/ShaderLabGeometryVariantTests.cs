@@ -635,6 +635,32 @@ public sealed partial class ShaderLabVariantTests
     }
 
     [Fact]
+    public void EquivalentGeometryRowsShareTripleButReceiveEveryEdit()
+    {
+        var shader = GeometryFixture(["KEY"], [0, 1], g: 1);
+        var pass = Pass(shader);
+        foreach (var ps in pass.ProgFragment!.SubPrograms)
+            ps.SourceCode = ps.SourceCode!.Replace("float4 data", "nointerpolation float4 data");
+        var rows = pass.ProgGeometry!.SubPrograms;
+        var copy = GeometryFixture(["KEY"], [0, 1], g: 1);
+        rows.Add(Pass(copy).ProgGeometry!.SubPrograms[1]);
+        rows.Add(rows[1]);
+        var result = LegacyDx11InterfaceLinker.Link(pass);
+        Assert.True(result.Success, result.Diagnostic);
+        Assert.Equal(2, result.GeometryChain!.CompatibleTriples);
+        Assert.Equal(2, result.GeometryChain.PropagatedFlatFields);
+        Assert.Equal(7, result.GeometryChain.SourceProofs.Count);
+        Assert.Equal(3, result.ChangedPrograms);
+        Assert.Equal(rows[1].SourceCode, rows[2].SourceCode);
+        Assert.Contains("nointerpolation float4 data", rows[2].SourceCode);
+        Assert.Equal(["#pragma multi_compile_geometry _ KEY"], Pragmas(Write(shader)));
+        Assert.True(LegacyDx11GeometryInterfaceLinker.Link(pass, allowPadding: false).Success);
+        rows[2].SourceCode += " ";
+        Assert.StartsWith("DUPLICATE_VARIANT_CONDITION", AssertGeometryRollback(pass));
+        AssertSkipped(shader, UnprovenRouting);
+    }
+
+    [Fact]
     public void OnlyFinalLinkedInterfacesCanBeScopedAndProofCannotGoStale()
     {
         var shader = GeometryFixture(["KEY"], [0, 1], g: 1);
@@ -666,7 +692,10 @@ public sealed partial class ShaderLabVariantTests
             case "local": gs.RemoveAt(3); break;
             case "family": Pass(shader).ProgFragment!.SubPrograms.Add(new() { KeywordIndices = [1] }); break;
             case "fallback": gs.Reverse(); break;
-            case "duplicate": gs.Add(gs[0]); break;
+            case "duplicate":
+                gs.Add(new() { Success = true, KeywordIndices = [.. gs[0].KeywordIndices],
+                    SourceCode = gs[0].SourceCode, ParameterBlobIndex = gs[0].ParameterBlobIndex, BlobIndex = 99 });
+                break;
             case "index": gs[0].KeywordIndices.Add(0); break;
         }
         AssertSkipped(shader, UnprovenRouting);

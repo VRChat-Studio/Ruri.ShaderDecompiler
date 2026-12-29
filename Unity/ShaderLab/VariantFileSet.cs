@@ -33,7 +33,9 @@ internal sealed class VariantFileSet
         _writeVariant = writeVariant;
     }
 
-    public bool IsSplitting => !string.IsNullOrEmpty(FolderName);
+    // A single emitted body stays inline, even when several physical rows supplied it.
+    public bool ShouldSplit(List<StageRowGroup> groups) => !string.IsNullOrEmpty(FolderName)
+        && (groups.Count > 1 || groups[0].EmittedRows.Skip(1).Any());
 
     /// <summary>
     /// Store one variant body and return the <c>#include</c> path for it.

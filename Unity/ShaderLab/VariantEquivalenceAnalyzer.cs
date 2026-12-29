@@ -30,7 +30,7 @@ internal static class VariantEquivalenceAnalyzer
         int[] bits = geometry ? [Vertex, Geometry, Fragment] : [Vertex, Fragment];
         string[] labels = geometry ? ["Vertex", "Geometry", "Fragment"] : ["Vertex", "Fragment"];
         var slots = labels.Select(label => pass.GetProgramSlot(label)!).ToArray();
-        var routes = slots.Select(slot => LegacyDx11VariantRouting.BuildStage(slot.SubPrograms)).ToArray();
+        var routes = slots.Select(LegacyDx11VariantRouting.BuildStage).ToArray();
         var indices = routes[0].Keywords.ToDictionary(index => names[index], StringComparer.Ordinal);
         var dimensions = groups.Select((group, index) => (group, index))
             .Where(pair => pair.group.StageMask == full)
@@ -62,7 +62,7 @@ internal static class VariantEquivalenceAnalyzer
         var stages = new Stage[slots.Length];
         for (int s = 0; s < slots.Length; s++)
         {
-            if (Stage.Read(slots[s], writer) is not { } stage) return Skip(UnavailableProgram);
+            if (Stage.Read(slots[s], routes[s].Rows, writer) is not { } stage) return Skip(UnavailableProgram);
             stages[s] = stage;
         }
 
@@ -326,19 +326,8 @@ internal static class VariantEquivalenceAnalyzer
         return vertices;
     }
 
-    private readonly record struct Layout(byte[] Bytes)
-    {
-        public bool Equals(Layout other) => Bytes.AsSpan().SequenceEqual(other.Bytes);
-        public override int GetHashCode()
-        {
-            var hash = new HashCode();
-            hash.AddBytes(Bytes);
-            return hash.ToHashCode();
-        }
-    }
-
     private readonly record struct ProgramKey(string Body, sbyte Type, sbyte Tier, long Requirements,
-        string Extension, Layout Parameters, uint? UnresolvedBlob);
+        string Extension, ParameterLayout Parameters);
 
     private sealed class Stage
     {
@@ -349,7 +338,7 @@ internal static class VariantEquivalenceAnalyzer
         public double MeanBodyLength => (double)_bodyLength / Count;
         public int DistinctPrograms { get; private set; }
 
-        public static Stage? Read(UnitySerializedProgram program, BatchOptionWriter writer)
+        public static Stage? Read(UnitySerializedProgram program, CanonicalStage rows, BatchOptionWriter writer)
         {
             var stage = new Stage();
             var programs = new Dictionary<ProgramKey, int>();
@@ -357,9 +346,8 @@ internal static class VariantEquivalenceAnalyzer
             {
                 // Common parameters are identical by construction within this slot.
                 // Require them to be readable, then compare every per-row layout.
-                writer.EncodeSymbols(program.CommonParameters);
-                bool partialCommon = program.CommonParameters.ConstantBufferParameters.Any(cb => cb.IsPartialCB);
-                foreach (var row in program.SubPrograms)
+                bool partialCommon = ParameterLayout.ReadCommon(program, writer);
+                foreach (var row in rows.Representatives)
                 {
                     if (!row.Success || !string.Equals(row.SourceLanguage, "hlsl", StringComparison.OrdinalIgnoreCase)
                         || string.IsNullOrWhiteSpace(row.SourceCode) || row.Parameters is null)
@@ -369,16 +357,8 @@ internal static class VariantEquivalenceAnalyzer
                     // resource declarations and executable code. Match WriteBody exactly.
                     string body = TextLines.TrimTrailingWhitespace(row.SourceCode);
                     stage._bodyLength += body.Length;
-                    var parameters = row.Parameters;
-                    var layout = new Layout(writer.EncodeSymbols(parameters).ToArray());
-                    // Empty tables and partial constant buffers can leave layout
-                    // information in an external blob, even with other bindings present.
-                    bool empty = parameters.GetResourceBindingCount() == 0 && parameters.ConstantBufferParameters.Count == 0
-                        && parameters.VectorParameters.Count == 0 && parameters.MatrixParameters.Count == 0
-                        && parameters.DescriptorSetParameters.Count == 0;
-                    bool unresolved = empty || partialCommon || parameters.ConstantBufferParameters.Any(cb => cb.IsPartialCB);
                     var key = new ProgramKey(body, row.GpuProgramType, row.ShaderHardwareTier, row.ShaderRequirements,
-                        row.SourceFileExtension, layout, unresolved ? row.ParameterBlobIndex : null);
+                        row.SourceFileExtension, ParameterLayout.Read(row, partialCommon, writer));
                     if (!programs.TryGetValue(key, out int id))
                     {
                         programs.Add(key, id = programs.Count);

@@ -855,6 +855,107 @@ public sealed partial class ShaderLabVariantTests
     }
 
     [Theory]
+    [InlineData(ShaderLabKeywordLayout.Independent)]
+    [InlineData(ShaderLabKeywordLayout.CacheGroups)]
+    [InlineData(ShaderLabKeywordLayout.CacheStageGroups)]
+    public void EquivalentRowsMatchSingleRowBaselineAcrossWriters(ShaderLabKeywordLayout layout)
+    {
+        var shader = Binary();
+        ShaderLabPassOptions options = (_, _, _, _, _) => new([Catalog], layout);
+        var baseline = ShaderLabWriter.WriteSplit(shader, "parts", options);
+        var inline = Write(shader, layout: layout);
+        var pass = Pass(shader);
+        var rows = pass.ProgFragment!.SubPrograms;
+        rows.Add(Pass(Binary()).ProgFragment!.SubPrograms[1]);
+        rows.Add(rows[0]);
+        Assert.Equal(4, LegacyDx11VariantRouting.ProveVariantFamilies(shader.ParsedForm.KeywordNames, pass)!.Count);
+        for (int i = 0; i < 2; i++)
+        {
+            var stats = new List<ShaderLabStageStatistics>();
+            Assert.Equal(inline, Write(shader, stats, layout));
+            if (layout == ShaderLabKeywordLayout.CacheStageGroups)
+            {
+                Assert.Equal(4, stats[1].OriginalVariants);
+                Assert.Equal(1, stats[1].ProjectedVariants);
+            }
+            var split = ShaderLabWriter.WriteSplit(shader, "parts", options);
+            Assert.Equal(baseline.ShaderText, split.ShaderText);
+            Assert.Equal(baseline.VariantFiles, split.VariantFiles);
+            var files = new Dictionary<string, string>();
+            Assert.Equal(baseline.ShaderText, ShaderLabWriter.WriteSplitTo(shader, "parts", files.Add, options));
+            Assert.Equal(baseline.VariantFiles, files);
+        }
+        Assert.Equal(4, rows.Count);
+        Assert.Same(rows[0], rows[3]);
+    }
+
+    [Fact]
+    public void ConflictingSourceKeepsEveryBodyAndBlocksProjection()
+    {
+        var shader = Binary();
+        var rows = Pass(shader).ProgFragment!.SubPrograms;
+        var conflict = Pass(Binary()).ProgFragment!.SubPrograms[1];
+        conflict.SourceCode += " // distinct source";
+        rows.Add(conflict);
+        var stats = new List<ShaderLabStageStatistics>();
+        var source = Write(shader, stats);
+        Assert.Contains(rows[1].SourceCode + Environment.NewLine, source);
+        Assert.Contains(conflict.SourceCode, source);
+        Assert.Equal(2, stats.Count);
+        Assert.All(stats, s => Assert.Equal(UnprovenRouting, Assert.Single(s.Decisions).Disposition));
+        var split = ShaderLabWriter.WriteSplit(shader, "parts");
+        Assert.Equal(5, split.VariantFiles.Count);
+        Assert.DoesNotContain("distinct source", split.VariantFiles["Sub0_Pass0_Fragment_b1.hlsl"]);
+        Assert.Contains("distinct source", split.VariantFiles["Sub0_Pass0_Fragment_b1_v2.hlsl"]);
+    }
+
+    [Fact]
+    public void OnlyOneLogicalBodyStaysInlineAndRealFileCollisionsSurvive()
+    {
+        var shader = Fixture([], [0], _ => 1, _ => 2);
+        var baseline = ShaderLabWriter.Write(shader);
+        foreach (var (_, stage) in Pass(shader).EnumerateProgramSlots())
+            stage.SubPrograms.Add(stage.SubPrograms[0]);
+        var split = ShaderLabWriter.WriteSplit(shader, "parts");
+        Assert.Equal(baseline, split.ShaderText);
+        Assert.Empty(split.VariantFiles);
+
+        shader = Binary();
+        var rows = Pass(shader).ProgFragment!.SubPrograms;
+        rows[1].BlobIndex = rows[0].BlobIndex;
+        rows.Add(rows[1]);
+        split = ShaderLabWriter.WriteSplit(shader, "parts");
+        Assert.Equal(4, split.VariantFiles.Count);
+        Assert.Contains("Sub0_Pass0_Fragment_b0_v2.hlsl", split.VariantFiles.Keys);
+    }
+
+    [Theory]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    public void DuplicateParameterLayoutsRequireUnresolvedBlobs(bool partialCommon, bool partialRow, bool equivalent)
+    {
+        var shader = Binary();
+        var stage = Pass(shader).ProgFragment!;
+        stage.CommonParameters.ConstantBufferParameters.Add(new() { IsPartialCB = partialCommon });
+        var rows = stage.SubPrograms;
+        rows.Add(Pass(Binary()).ProgFragment!.SubPrograms[1]);
+        foreach (var row in rows.Skip(1))
+            row.Parameters.ConstantBufferParameters = [new() { IsPartialCB = partialRow,
+                StructParameters = [new() { VectorMembers = [new() { Name = "tint" }] }] }];
+        rows[2].ParameterBlobIndex = 7;
+        bool Proven() => LegacyDx11VariantRouting.ProveVariantFamilies(shader.ParsedForm.KeywordNames, Pass(shader)) is not null;
+        Assert.Equal(equivalent, Proven());
+        rows[1].ParameterBlobIndex = 7;
+        Assert.True(Proven());
+        rows[2].Parameters.ConstantBufferParameters[0].StructParameters[0].VectorMembers[0].Index = 16;
+        Assert.False(Proven());
+        var split = ShaderLabWriter.WriteSplit(shader, "parts");
+        Assert.Equal(5, split.VariantFiles.Count);
+        Assert.Contains("Sub0_Pass0_Fragment_b1_v2.hlsl", split.VariantFiles.Keys);
+    }
+
+    [Theory]
     [InlineData("DuplicateRow")]
     [InlineData("DuplicateIndex")]
     [InlineData("MissingHlsl")]
@@ -870,7 +971,10 @@ public sealed partial class ShaderLabVariantTests
         var row = stage.SubPrograms[1];
         switch (problem)
         {
-            case "DuplicateRow": stage.SubPrograms.Add(row); break;
+            case "DuplicateRow":
+                stage.SubPrograms.Add(new() { Success = true, KeywordIndices = [.. row.KeywordIndices],
+                    SourceCode = row.SourceCode, BlobIndex = row.BlobIndex + 1 });
+                break;
             case "DuplicateIndex": row.KeywordIndices.Add(0); break;
             case "MissingHlsl": row.SourceCode = " "; break;
             case "Failed": row.Success = false; break;
@@ -884,6 +988,8 @@ public sealed partial class ShaderLabVariantTests
         Assert.Equal(["#pragma multi_compile _ KEY"], Pragmas(Write(shader, stats)));
         Assert.Equal(2, stats.Count);
         Assert.All(stats, s => Assert.Equal(s.OriginalVariants, s.ProjectedVariants));
+        if (problem is "DuplicateRow" or "DuplicateIndex")
+            Assert.All(stats, s => Assert.Equal(UnprovenRouting, Assert.Single(s.Decisions).Disposition));
     }
 
     [Fact]
