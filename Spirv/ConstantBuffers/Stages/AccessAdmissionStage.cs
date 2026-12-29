@@ -42,7 +42,12 @@ internal static class AccessAdmissionStage
 
                 plan.ComponentReads.Clear();
                 plan.RegisterReaderId = context.Module.AllocateId();
-                context.Note(plan, "using physical register dispatch for mixed instance reads");
+                if (plan.Block.Symbol.StructParameters.Length == 0)
+                {
+                    PhysicalRegisterAdmission.ApplyDeclaredExtent(context, plan);
+                    context.Note(plan, "using physical register dispatch for composite vector reads");
+                }
+                else context.Note(plan, "using physical register dispatch for mixed instance reads");
             }
 
             survived.Add(plan);

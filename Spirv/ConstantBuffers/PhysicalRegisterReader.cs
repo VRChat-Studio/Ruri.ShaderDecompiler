@@ -4,7 +4,7 @@ using Op = Silk.NET.SPIRV.Op;
 namespace Ruri.ShaderTools.Spirv.ConstantBuffers;
 
 /// <summary>
-/// Read a physical register from a dense struct array and its backing tail.
+/// Read a physical register from a partition of vectors or a dense struct array.
 /// A byte address wraps modulo 2^28 registers. For e.g. seven registers per
 /// instance this can change the field as well as the instance. Divide the
 /// original register only after the wrap and guard both arrays before loading.
@@ -48,6 +48,32 @@ internal static class PhysicalRegisterReader
         EmitOp(OpFunction, vector, plan.RegisterReaderId, 0, signature);
         EmitOp(OpFunctionParameter, number, register);
         EmitOp(OpLabel, module.AllocateId());
+
+        if (body.Shape.Kind == MemberShapeKind.Vector)
+        {
+            // Compare the original wrapped register before subtracting a base.
+            // Each returning arm loads only its own member.
+            for (int i = 0; i < plan.Layout.Members.Count; i++)
+            {
+                var region = plan.Layout.Members[i];
+                uint next = module.AllocateId(), hit = module.AllocateId();
+                uint start = (uint)region.RegisterOffset;
+                uint endRegister = start + (uint)region.RegisterCount;
+                uint condition = Binary((ushort)Op.ULessThan, boolean, register, Constant(endRegister));
+                EmitOp((ushort)Op.SelectionMerge, next, 0);
+                EmitOp(OpBranchConditional, condition, hit, next);
+                EmitOp(OpLabel, hit);
+                uint index = Constant((uint)i);
+                uint value = region.RegisterCount == 1 ? Read(vector, index)
+                    : Read(vector, index, start == 0 ? register : Binary(OpISub, number, register, Constant(start)));
+                EmitOp(OpReturnValue, value);
+                EmitOp(OpLabel, next);
+            }
+            EmitOp(OpReturnValue, zero);
+            EmitOp(OpFunctionEnd);
+            module.Instructions.AddRange(code);
+            return;
+        }
 
         // Early returns keep speculative reads out of the other region.
         uint withinBuffer = module.AllocateId(), outside = module.AllocateId();

@@ -129,7 +129,6 @@ internal static class AccessRetargetStage
         // index the new block and must never enter the flat-access parser.
         foreach (var plan in planByVariable.Values)
             if (plan.RegisterReaderId != 0) PhysicalRegisterReader.Emit(context, plan);
-        if (context.Plans.Any(p => p.RegisterReaderId != 0)) BufferDeclarations.PrepareReaders(context);
     }
 
     private static void EnsurePointerType(StructuringContext context, Dictionary<uint, uint> cache, uint typeId)

@@ -51,10 +51,20 @@ public sealed partial class StereoBufferTests
         return result;
     }
 
+    private static DecompileResult EmitValidated(byte[] binary, SerializedProgramData symbols, uint model = 50)
+    {
+        var result = SpirvValidation.RunWithEmission(binary, new DecompileOptions
+        {
+            Symbols = symbols, ShaderModel = model, KeepIntermediates = true,
+        }, out _);
+        Assert.True(result.Success, result.ErrorMessage);
+        return result;
+    }
+
     [Fact]
     public void DxbcRecoversTheStereoBindingMatrixAndMaskedEye()
     {
-        var result = Emit(VertexDxbc, Stereo());
+        var result = EmitValidated(VertexDxbc, Stereo());
         string source = result.SourceCode!;
         Assert.Contains("cbuffer UnityStereoGlobals : register(b3)", source);
         Assert.Matches(@"column_major float4x4 unity_StereoMatrixVP\[2u?\] : packoffset\(c24\)", source);
@@ -111,7 +121,7 @@ public sealed partial class StereoBufferTests
             .. symbols.ConstantBufferParameters[0].MatrixParameters,
         ];
 
-        var result = Emit(dxbc, symbols, model);
+        var result = EmitValidated(dxbc, symbols, model);
         Assert.Contains("[UnityStereoGlobals] using serialized size 1088 bytes (68 registers)", result.StructuringLog);
         Assert.Contains("int unity_StereoEyeIndex : packoffset(c0)", result.SourceCode);
         Assert.DoesNotContain("4096", result.SourceCode);
@@ -216,7 +226,13 @@ public sealed partial class StereoBufferTests
     [InlineData(60)]
     public void DxbcDrawIdsAreLoweredOnlyForEmission(uint model)
     {
-        var result = Emit(VertexDxbc, Stereo(), model);
+        var result = SpirvValidation.RunWithEmission(VertexDxbc, new DecompileOptions
+        {
+            Symbols = Stereo(), ShaderModel = model, KeepIntermediates = true,
+        }, out var emission);
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.DoesNotContain(SpirvModule.Parse(emission).Instructions, i => i.OpCode == OpDecorate &&
+            i[2] == Decoration.BuiltIn && i[3] == (uint)Silk.NET.SPIRV.BuiltIn.BaseInstance);
         Assert.Contains(": SV_InstanceID", result.SourceCode);
         Assert.DoesNotContain("SPIRV_Cross_VertexInfo", result.SourceCode);
         Assert.DoesNotContain("BaseInstance", result.SourceCode);
@@ -240,6 +256,45 @@ public sealed partial class StereoBufferTests
         Assert.Contains(": SV_InstanceID", result.SourceCode);
         Assert.DoesNotContain("SPIRV_Cross_VertexInfo", result.SourceCode);
         Assert.DoesNotContain("BaseInstance", result.SourceCode);
+    }
+
+    [Fact]
+    public void MirroredLayerWriteRetiresOnlyTheLocationOutput()
+    {
+        var dxbc = VertexDxbc.ToArray();
+        int output = dxbc.AsSpan().IndexOf("OSGN"u8) + 16;
+        dxbc[output + 8] = 4;  // D3D_NAME_RENDER_TARGET_ARRAY_INDEX
+        dxbc[output + 12] = 1; // uint
+        dxbc[output + 20] = 1; // register 0, component x
+        var module = SpirvLiteral.WordsToBytes([
+            SpirvModule.MagicNumber, 0x10500, 0, 16, 0,
+            MakeInstructionWord(OpCapability, 2), 1,
+            MakeInstructionWord(OpCapability, 2), (uint)Silk.NET.SPIRV.Capability.ShaderLayer,
+            MakeInstructionWord(OpMemoryModel, 3), 0, 1,
+            MakeInstructionWord(OpEntryPoint, 7), 0, 3, 0x6e69616d, 0, 12, 13,
+            MakeInstructionWord(OpName, 3), 13, 0x61,
+            MakeInstructionWord(OpDecorate, 4), 12, Decoration.BuiltIn, (uint)Silk.NET.SPIRV.BuiltIn.Layer,
+            MakeInstructionWord(OpDecorate, 4), 13, Decoration.Location, 0,
+            MakeInstructionWord(OpTypeVoid, 2), 1,
+            MakeInstructionWord(OpTypeFunction, 3), 2, 1,
+            MakeInstructionWord(OpTypeInt, 4), 5, 32, 0,
+            MakeInstructionWord(OpTypePointer, 4), 6, StorageClass.Output, 5,
+            MakeInstructionWord(OpVariable, 4), 6, 12, StorageClass.Output,
+            MakeInstructionWord(OpVariable, 4), 6, 13, StorageClass.Output,
+            MakeInstructionWord(OpConstant, 4), 5, 8, 0,
+            MakeInstructionWord(OpFunction, 5), 1, 3, 0, 2,
+            MakeInstructionWord(OpLabel, 2), 4,
+            MakeInstructionWord(OpStore, 3), 13, 8,
+            MakeInstructionWord(OpStore, 3), 12, 8,
+            MakeInstructionWord(253, 1),
+            MakeInstructionWord(OpFunctionEnd, 1),
+        ]);
+        var lowered = LegacyDx11LayerOutputLowering.Apply(module, dxbc, tessellationVertex: true);
+        SpirvValidation.AssertValid(lowered, "Layer output");
+        var ops = SpirvModule.Parse(lowered).Instructions;
+        Assert.Equal(12u, Assert.Single(ops, i => i.OpCode == OpVariable)[2]);
+        Assert.Equal(12u, Assert.Single(ops, i => i.OpCode == OpStore)[1]);
+        Assert.Single(ops, i => i.OpCode == OpNop);
     }
 
     [Fact]

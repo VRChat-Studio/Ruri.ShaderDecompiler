@@ -69,13 +69,14 @@ internal sealed class LegacyDx11TessellationModule
             carrierId = module.AllocateId();
         }
 
+        var retired = new HashSet<SpirvInstruction>();
         var patchedNames = new HashSet<string>(names.Values, StringComparer.Ordinal);
         foreach (SpirvInstruction instruction in instructions)
         {
             switch (instruction.OpCode)
             {
                 case OpName when names.ContainsKey(instruction[1]):
-                    instruction.MakeNop();
+                    retired.Add(instruction);
                     break;
                 case OpName when patchedNames.Contains(SpirvLiteral.ReadString(instruction.Words, 2)):
                     throw Unsupported("generated SPIR-V name collision");
@@ -89,17 +90,18 @@ internal sealed class LegacyDx11TessellationModule
                     if ((ExecutionMode)instruction[2] is ExecutionMode.DenormPreserve or ExecutionMode.DenormFlushToZero
                         or ExecutionMode.SignedZeroInfNanPreserve or ExecutionMode.RoundingModeRte or ExecutionMode.RoundingModeRtz)
                         instruction[1] = carrierId;
-                    else instruction.MakeNop();
+                    else retired.Add(instruction);
                     break;
                 case OpCapability when instruction[1] == (uint)Capability.Tessellation:
-                    instruction.MakeNop();
+                    retired.Add(instruction);
                     break;
                 case OpDecorate when byId.ContainsKey(instruction[1]):
-                    if (instruction[2] != (uint)Silk.NET.SPIRV.Decoration.Invariant) instruction.MakeNop();
+                    if (instruction[2] != (uint)Silk.NET.SPIRV.Decoration.Invariant) retired.Add(instruction);
                     break;
             }
         }
 
+        instructions.RemoveAll(retired.Contains);
         string carrierName = Encoding.UTF8.GetString(SpirvLiteral.EntryPointName(entry.Words, out int interfaceStart));
         uint[] interfaceIds = entry.Words[interfaceStart..].ToArray();
         if (module.Header[1] < 0x10400)

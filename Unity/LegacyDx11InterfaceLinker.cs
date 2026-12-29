@@ -139,18 +139,20 @@ public static class LegacyDx11InterfaceLinker
             }
             if (slots.Any(slot => slot.Stage != "Vertex" && slot.Stage != "Fragment"))
                 throw new Unsupported("UNSUPPORTED_STAGE_TOPOLOGY: only a direct Vertex/Fragment pass is supported");
-            if (pass.ProgVertex?.SubPrograms.Count > 0 && (pass.ProgFragment?.SubPrograms.Count ?? 0) == 0)
+            var vertexRows = LegacyDx11StageRowCanonicalizer.Canonicalize(pass.ProgVertex ?? new());
+            var pixelRows = LegacyDx11StageRowCanonicalizer.Canonicalize(pass.ProgFragment ?? new());
+            if ((vertexRows.Diagnostic ?? pixelRows.Diagnostic) is { } diagnostic)
+                throw new Unsupported(diagnostic);
+            if (vertexRows.Groups.Count > 0 && pixelRows.Groups.Count == 0)
             {
                 result.Success = true;
                 result.Status = "SKIPPED_VERTEX_ONLY_PASS";
                 return result;
             }
-            var vertices = pass.ProgVertex?.SubPrograms.Select(program => Parse(program, true)).ToList() ?? new();
-            var pixels = pass.ProgFragment?.SubPrograms.Select(program => Parse(program, false)).ToList() ?? new();
+            var vertices = vertexRows.Representatives.Select(program => Parse(program, true)).ToList();
+            var pixels = pixelRows.Representatives.Select(program => Parse(program, false)).ToList();
             if (vertices.Count == 0 || pixels.Count == 0)
                 throw new Unsupported("MISSING_ADJACENT_STAGE");
-            ValidateVariants(vertices);
-            ValidateVariants(pixels);
             var sharedKeywords = vertices.SelectMany(model => model.Keywords).ToHashSet();
             sharedKeywords.IntersectWith(pixels.SelectMany(model => model.Keywords));
             bool Compatible(Model vertex, Model pixel) => sharedKeywords.All(keyword => vertex.Keywords.Contains(keyword) == pixel.Keywords.Contains(keyword));
@@ -194,13 +196,13 @@ public static class LegacyDx11InterfaceLinker
             }
             var models = consumers.Select(pair => pair.Vertex).Concat(pixels.Where(pairedPixels.Contains)).ToList();
             var ordered = BuildLayout(models, out string? conflict);
-            var updates = new List<(Model Model, string Source)>();
+            var updates = new Dictionary<UnitySerializedSubProgram, string>(ReferenceEqualityComparer.Instance);
             int padding = 0, widening = 0, familyCount = 0;
             bool pairedCompilation = unpaired > 0;
             if (ordered is not null)
             {
                 foreach (Model model in models)
-                    updates.Add((model, Rewrite(model, ordered, ref padding, ref widening)));
+                    updates.Add(model.Program, Rewrite(model, ordered, ref padding, ref widening));
             }
             else
             {
@@ -228,19 +230,12 @@ public static class LegacyDx11InterfaceLinker
                     if (layout is null)
                         throw new Unsupported(familyConflict + "; conflict remains in a proven keyword family");
                     foreach (Model model in family)
-                        updates.Add((model, Rewrite(model, layout, ref padding, ref widening)));
+                        updates.Add(model.Program, Rewrite(model, layout, ref padding, ref widening));
                     familyCount++;
                 }
             }
             // No metadata is mutated before every program passed all checks.
-            foreach (var update in updates)
-            {
-                if (update.Model.Source != update.Source)
-                {
-                    update.Model.Program.SourceCode = update.Source;
-                    result.ChangedPrograms++;
-                }
-            }
+            result.ChangedPrograms = LegacyDx11StageRowCanonicalizer.Commit(vertexRows.Groups.Concat(pixelRows.Groups), updates);
             result.Success = true;
             result.CompatiblePairs = compatiblePairs;
             result.PreservedUnpairedPrograms = unpaired;
@@ -316,19 +311,6 @@ public static class LegacyDx11InterfaceLinker
                 ScalarType = output.BaseType,
                 CompatibleConsumedPixelBlobIndices = consumed.Select(pair => pair.Pixel.Program.BlobIndex).ToList(),
             });
-        }
-    }
-
-    private static void ValidateVariants(List<Model> models)
-    {
-        var keys = new HashSet<string>(StringComparer.Ordinal);
-        foreach (Model model in models)
-        {
-            string key = string.Join(",", model.Keywords.OrderBy(keyword => keyword));
-            // The source writer dispatches by keyword condition only. Tier/API
-            // ambiguity cannot be resolved from its defaulted metadata fields.
-            if (!keys.Add(key))
-                throw new Unsupported("DUPLICATE_VARIANT_CONDITION: source selection is ambiguous");
         }
     }
 

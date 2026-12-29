@@ -107,7 +107,7 @@ public sealed partial class StereoBufferTests
         var entry = module.Instructions.Single(i => i.OpCode == OpEntryPoint);
         entry.SetWords([MakeInstructionWord(OpEntryPoint, 10), .. entry.Words[1..], 50, 39]);
         ValidateIfAvailable(module.ToBytes(), "spv1.4");
-        var result = Emit(module.ToBytes(), InstanceSymbols(stride), model);
+        var result = EmitValidated(module.ToBytes(), InstanceSymbols(stride), model);
         Assert.Contains("physical register dispatch", result.StructuringLog);
         Assert.DoesNotContain("using serialized size", result.StructuringLog);
         Assert.Matches(@"Props\[2u?\] : packoffset\(c0\)", result.SourceCode);
@@ -442,7 +442,7 @@ public sealed partial class StereoBufferTests
             new("unity_StereoScaleOffset", ShaderParamType.Float, 1056, 2, 4)];
         symbols.ConstantBufferParameters.Add(stereo);
         symbols.BufferBindingParameters.Add(new("UnityStereoGlobals", 1));
-        var result = Emit(MixedInstanceVertex(stride, stereo: true).ToBytes(), symbols, model);
+        var result = EmitValidated(MixedInstanceVertex(stride, stereo: true).ToBytes(), symbols, model);
         Assert.Contains("[UnityStereoGlobals] using serialized size 1088 bytes (68 registers)", result.StructuringLog);
         Assert.Matches(@"unity_StereoMatrixVP\[2u?\] : packoffset\(c24\)", result.SourceCode);
         Assert.Matches(@"float3 unity_StereoWorldSpaceCameraPos\[2u?\] : packoffset\(c64\)", result.SourceCode);

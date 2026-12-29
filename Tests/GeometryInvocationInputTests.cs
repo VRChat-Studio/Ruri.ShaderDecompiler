@@ -67,6 +67,7 @@ public sealed class GeometryInvocationInputTests
         });
 
         Assert.True(result.Success, result.ErrorMessage);
+        AssertCapturedStages(result);
         Assert.Equal(PipelineStage.Geometry, result.Stage);
         string source = result.SourceCode!;
         Assert.Contains("[instance(4)]", source);
@@ -91,12 +92,11 @@ public sealed class GeometryInvocationInputTests
     [InlineData(60u)]
     public void InstancedGeometryComposesWithPositionInputLowering(uint model)
     {
-        using var decompiler = new ShaderDecompiler();
-        DecompileResult result = decompiler.Decompile(InstancedGeometryWithPositionDxbc, new DecompileOptions
+        DecompileResult result = SpirvValidation.RunWithEmission(InstancedGeometryWithPositionDxbc, new DecompileOptions
         {
             ShaderModel = model,
             KeepIntermediates = true,
-        });
+        }, out var actualEmission);
 
         Assert.True(result.Success, result.ErrorMessage);
         string source = result.SourceCode!;
@@ -116,7 +116,9 @@ public sealed class GeometryInvocationInputTests
         Assert.DoesNotContain($"TEXCOORD{location};", input.Groups[1].Value);
         AssertTemporaryLayout(position);
         var temporary = HlslGeometrySystemInputs.Lower(position, positionLowered: true).Spirv;
-        var emitted = SpirvModule.Parse(temporary).Instructions;
+        var emitted = SpirvModule.Parse(actualEmission).Instructions;
+        Assert.DoesNotContain(emitted, i => i.OpCode == OpDecorate && i[2] == Decoration.BuiltIn &&
+            i[3] == (uint)BuiltIn.InvocationId);
         var output = Assert.Single(ops, i => i.OpCode == OpVariable && i[3] == StorageClass.Output &&
             ops.Any(d => d.OpCode == OpDecorate && d[1] == i[2] && d[2] == Decoration.BuiltIn && d[3] == (uint)BuiltIn.Position));
         var positionDecoration = Assert.Single(emitted, i => i.OpCode == OpDecorate &&
@@ -1089,7 +1091,7 @@ public sealed class GeometryInvocationInputTests
         }
     }
 
-    private static byte[] Signature(params DxbcSignatureElement[] fields)
+    internal static byte[] Signature(params DxbcSignatureElement[] fields)
     {
         using var stream = new MemoryStream();
         using var writer = new BinaryWriter(stream);

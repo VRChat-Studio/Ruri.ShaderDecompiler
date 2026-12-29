@@ -3,6 +3,7 @@ using Ruri.ShaderTools.Pipeline.Backend;
 using Ruri.ShaderTools.Pipeline.Diagnostics;
 using Ruri.ShaderTools.Pipeline.Frontend;
 using Ruri.ShaderTools.Pipeline.Naming;
+using Ruri.ShaderTools.Spirv;
 using Ruri.ShaderTools.Spirv.ConstantBuffers;
 using Ruri.ShaderTools.Spirv.Interstage;
 using Ruri.ShaderTools.Spirv.ScalarLayout;
@@ -32,6 +33,8 @@ internal sealed class DecompilePipeline
     private readonly ConstantBufferStructurer _structurer = new();
     private readonly SpirvCrossDriver _driver = new();
     private readonly SpirvFrontend _frontend = new();
+
+    internal Action<ReadOnlySpan<byte>>? EmissionObserver { init => _driver.EmissionObserver = value; }
 
     public DecompileResult Run(byte[] binary, DecompileOptions options)
     {
@@ -65,11 +68,13 @@ internal sealed class DecompilePipeline
                 deferShared: options.SymbolBinders.Count != 0, out var deferred);
             if (format == ShaderBinaryFormat.Dxbc && shaderModel == 50)
                 spirv = LegacyDx11LayerOutputLowering.Apply(spirv, binary, options.TessellationVertex);
+            spirv = SpirvModuleNormalizer.Normalize(spirv);
             deepestModule = spirv;
             if (captureStages) result.SpirvAfterFrontend = spirv;
 
             stage = DecompileStage.ConstantBufferStructuring;
-            byte[] structured = Structure(spirv, symbols);
+            // Rewrite already normalizes with the alias map, including on early exits.
+            byte[] structured = Structure(spirv, symbols, format == ShaderBinaryFormat.Dxbc ? binary : null);
             deepestModule = structured;
             if (captureStages) result.SpirvAfterStructuring = structured;
 
@@ -81,11 +86,11 @@ internal sealed class DecompilePipeline
                 // to both snapshots once the final interface is known.
                 stage = DecompileStage.InterstageSlotAssignment;
                 var interstage = deferred.Select(structured, symbols.EntryPoint);
-                structured = InterstageSlotAssigner.Rewrite(structured, interstage);
+                structured = SpirvModuleNormalizer.Normalize(InterstageSlotAssigner.Rewrite(structured, interstage));
                 deepestModule = structured;
                 if (captureStages)
                 {
-                    result.SpirvAfterFrontend = InterstageSlotAssigner.Rewrite(spirv, interstage);
+                    result.SpirvAfterFrontend = SpirvModuleNormalizer.Normalize(InterstageSlotAssigner.Rewrite(spirv, interstage));
                     result.SpirvAfterStructuring = structured;
                 }
             }
@@ -96,6 +101,7 @@ internal sealed class DecompilePipeline
             bool legacyTessellation = format == ShaderBinaryFormat.Dxbc && shaderModel == 50 &&
                 entry.Stage is PipelineStage.TessControl or PipelineStage.TessEvaluation;
             if (shaderModel == 50 && !legacyTessellation) injected = LegacyDx11UnityIdentifierNaming.Apply(injected);
+            injected = SpirvModuleNormalizer.Normalize(injected);
             deepestModule = injected;
             if (captureStages) result.SpirvAfterSymbolInjection = injected;
 
@@ -156,11 +162,12 @@ internal sealed class DecompilePipeline
     // the same message with the patch plan and built-in decorations attached
     // usually is not.
 
-    private byte[] Structure(byte[] spirv, SerializedProgramData symbols)
+    private byte[] Structure(byte[] spirv, SerializedProgramData symbols, byte[]? dxbc)
     {
         try
         {
-            return _structurer.Rewrite(spirv, symbols);
+            return _structurer.Rewrite(spirv, symbols,
+                dxbc is null ? null : binding => DxbcConstantBuffer.DynamicRegisterCount(dxbc, binding));
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {

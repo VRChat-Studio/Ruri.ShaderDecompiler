@@ -26,14 +26,15 @@ public sealed class UnsignedFloatEmissionTests
     [Fact]
     public void Sm51FoldsOnlyForDxbcEmission()
     {
-        using var decompiler = new ShaderDecompiler();
-        DecompileResult Run(byte[] input, uint model) => decompiler.Decompile(input,
-            new DecompileOptions { ShaderModel = model, KeepIntermediates = true });
-        var reference = Run(PixelDxbc, 60);
+        static DecompileResult Run(byte[] input, uint model, out byte[] emission) =>
+            SpirvValidation.RunWithEmission(input,
+                new DecompileOptions { ShaderModel = model, KeepIntermediates = true }, out emission);
+        var reference = Run(PixelDxbc, 60, out _);
         Assert.True(reference.Success, reference.ErrorMessage);
         Assert.Contains("uint64_t", reference.SourceCode);
 
-        var result = Run(PixelDxbc, 51);
+        var result = Run(PixelDxbc, 51, out var emission);
+        Assert.DoesNotContain(SpirvModule.Parse(emission).Instructions, i => i.OpCode == (ushort)Op.UConvert);
         Assert.True(result.Success, result.ErrorMessage);
         Assert.Equal(PipelineStage.Fragment, result.Stage);
         Assert.DoesNotContain("uint64_t", result.SourceCode);
@@ -47,7 +48,7 @@ public sealed class UnsignedFloatEmissionTests
 
         // Identical instructions supplied as raw SPIR-V must still reach the driver intact.
         var raw = new SpirvFrontend().Convert(ShaderBinaryFormat.Dxbc, PixelDxbc, 51).Spirv;
-        var native = Run(raw, 51);
+        var native = Run(raw, 51, out _);
         Assert.False(native.Success);
         Assert.Equal(DecompileStage.SourceEmission, native.FailedStage);
         Assert.Contains("64-bit integers", native.NativeToolDiagnostics);

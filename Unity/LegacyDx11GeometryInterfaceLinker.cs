@@ -87,11 +87,15 @@ public static class LegacyDx11GeometryInterfaceLinker
             var slots = pass.EnumerateProgramSlots().Where(x => x.Program.SubPrograms.Count > 0).ToList();
             if (slots.Count != 3 || slots.Any(x => x.Stage != "Vertex" && x.Stage != "Geometry" && x.Stage != "Fragment"))
                 throw new Unsupported("UNSUPPORTED_STAGE_TOPOLOGY: expected exactly Vertex/Geometry/Fragment");
-            var vertices = pass.ProgVertex!.SubPrograms.Select(x => Parse(x, "Vertex")).ToList();
-            var geometries = pass.ProgGeometry!.SubPrograms.Select(x => Parse(x, "Geometry", allowPadding,
+            var vertexRows = LegacyDx11StageRowCanonicalizer.Canonicalize(pass.ProgVertex!);
+            var geometryRows = LegacyDx11StageRowCanonicalizer.Canonicalize(pass.ProgGeometry!);
+            var pixelRows = LegacyDx11StageRowCanonicalizer.Canonicalize(pass.ProgFragment!);
+            if ((vertexRows.Diagnostic ?? geometryRows.Diagnostic ?? pixelRows.Diagnostic) is { } diagnostic)
+                throw new Unsupported(diagnostic);
+            var vertices = vertexRows.Representatives.Select(x => Parse(x, "Vertex")).ToList();
+            var geometries = geometryRows.Representatives.Select(x => Parse(x, "Geometry", allowPadding,
                 resolveOriginalBinary?.Invoke("Geometry", x))).ToList();
-            var pixels = pass.ProgFragment!.SubPrograms.Select(x => Parse(x, "Fragment")).ToList();
-            ValidateVariants(vertices); ValidateVariants(geometries); ValidateVariants(pixels);
+            var pixels = pixelRows.Representatives.Select(x => Parse(x, "Fragment")).ToList();
             bool hasZeroEmission = geometries.Any(g => g.ZeroEmission is not null);
             if (hasZeroEmission && (!SameVariantOrder(vertices, geometries) || !SameVariantOrder(geometries, pixels)))
                 throw new Unsupported("UNPROVEN_ZERO_EMISSION_VARIANT_ROUTING");
@@ -131,7 +135,7 @@ public static class LegacyDx11GeometryInterfaceLinker
                 if (emitters.Count > 0) PlanConsumer(pixel, pixel.Input, emitters, true, allowPadding, result);
             }
             var all = vertices.Concat(geometries).Concat(pixels).ToList();
-            var revised = new Dictionary<Model, string>();
+            var revised = new Dictionary<UnitySerializedSubProgram, string>(ReferenceEqualityComparer.Instance);
             foreach (Model model in all)
             {
                 string source = model.ZeroEmission?.Source ?? model.Source;
@@ -142,19 +146,24 @@ public static class LegacyDx11GeometryInterfaceLinker
                     source = source.Remove(edit.Start, edit.Length).Insert(edit.Start, edit.Text);
                 // Migrated glue must satisfy the same checks on an exact re-link.
                 if (model.EntryEdits.Count != 0) ParseGeometryEntry(Mask(source));
-                revised.Add(model, source);
+                revised.Add(model.Program, source);
             }
-            // Commit only after every variant family and both edges passed.
-            foreach (Model model in all)
+            // The outer linker counts changed physical programs from these proofs.
+            var groups = vertexRows.Groups.Concat(geometryRows.Groups).Concat(pixelRows.Groups).ToList();
+            foreach (var (model, group) in all.Zip(groups))
             {
-                string source = revised[model];
-                var proof = new LegacyDx11GeometrySourceProof { Stage = model.Stage, BlobIndex = model.Program.BlobIndex, BeforeSha256 = Hash(model.Source), AfterSha256 = Hash(source), ZeroEmissionFromDxbc = model.ZeroEmission is not null };
-                proof.PaddingSemantics.AddRange(model.Padding);
-                result.SourceProofs.Add(proof);
-                model.Program.SourceCode = source;
+                string before = Hash(model.Source), after = Hash(revised[model.Program]);
+                foreach (var member in group.Members.Distinct<UnitySerializedSubProgram>(ReferenceEqualityComparer.Instance))
+                {
+                    var proof = new LegacyDx11GeometrySourceProof { Stage = model.Stage, BlobIndex = member.BlobIndex,
+                        BeforeSha256 = before, AfterSha256 = after, ZeroEmissionFromDxbc = model.ZeroEmission is not null };
+                    proof.PaddingSemantics.AddRange(model.Padding);
+                    result.SourceProofs.Add(proof);
+                }
             }
+            int changed = LegacyDx11StageRowCanonicalizer.Commit(groups, revised);
             result.Success = true;
-            result.Status = all.Any(m => revised[m] != m.Source) ? "SOURCE_INTERFACE_LINKED" : "EXACT_SOURCE_CHAIN_VALIDATED";
+            result.Status = changed > 0 ? "SOURCE_INTERFACE_LINKED" : "EXACT_SOURCE_CHAIN_VALIDATED";
             if (hasZeroEmission) result.Evidence = "DXBC_RETURN_ONLY_PROVEN; SOURCE_INTERFACE_ONLY; FXC_UNITY_NOT_RUN";
         }
         catch (Unsupported ex)
@@ -311,13 +320,6 @@ public static class LegacyDx11GeometryInterfaceLinker
         (field.Semantic.Equals("SV_SampleIndex", StringComparison.OrdinalIgnoreCase) && field.Type == "uint") ||
         (field.Semantic.Equals("SV_Coverage", StringComparison.OrdinalIgnoreCase) && field.Type == "uint") ||
         (field.Semantic.Equals("SV_Position", StringComparison.OrdinalIgnoreCase) && field.Type == "float4");
-    private static void ValidateVariants(List<Model> models)
-    {
-        var keys = new HashSet<string>(StringComparer.Ordinal);
-        foreach (Model model in models)
-            if (!keys.Add(String.Join(",", model.Keywords.OrderBy(k => k))))
-                throw new Unsupported("DUPLICATE_VARIANT_CONDITION: source selection is ambiguous");
-    }
     private static HashSet<ushort> Shared(List<Model> first, List<Model> second)
     {
         var set = first.SelectMany(x => x.Keywords).ToHashSet(); set.IntersectWith(second.SelectMany(x => x.Keywords)); return set;

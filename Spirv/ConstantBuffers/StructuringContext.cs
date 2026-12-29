@@ -26,6 +26,7 @@ internal sealed class StructuringContext
 
     // --- inputs -------------------------------------------------------------
     public byte[] InputSpirv { get; }
+    public Func<int, int?>? DeclaredRegisters { get; init; }
     public SerializedProgramData Symbols { get; }
 
     /// <summary>

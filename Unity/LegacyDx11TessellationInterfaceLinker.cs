@@ -23,13 +23,22 @@ internal static class LegacyDx11TessellationInterfaceLinker
         {
             var stages = pass.EnumerateProgramSlots().Where(slot => slot.Program.SubPrograms.Count > 0)
                 .ToDictionary(slot => slot.Stage, slot => slot.Program);
+            // Compare the original HLSL before endpoint restoration or the uniform ABI fast path.
+            var routes = stages.ToDictionary(pair => pair.Key, pair => LegacyDx11VariantRouting.BuildStage(pair.Value));
+            foreach (var route in routes.Values)
+                if (route.Rows.Diagnostic is { } diagnostic)
+                {
+                    result.Diagnostic = diagnostic;
+                    return result;
+                }
+
             if (resolve is null || !stages.ContainsKey("Vertex") || !stages.ContainsKey("Hull") || !stages.ContainsKey("Domain")
                 || stages.Keys.Any(stage => stage is not ("Vertex" or "Hull" or "Domain" or "Geometry" or "Fragment")))
                 throw new InvalidDataException("Expected VS/HS/DS with optional GS and PS and the original DXBC for each stage.");
 
             var contracts = new Dictionary<UnitySerializedSubProgram, Contract>();
-            foreach (var (stage, slot) in stages)
-            foreach (var program in slot.SubPrograms)
+            foreach (var (stage, route) in routes)
+            foreach (var program in route.Rows.Representatives)
             {
                 if (!program.Success || program.SourceLanguage != "hlsl" || string.IsNullOrWhiteSpace(program.SourceCode))
                     throw new InvalidDataException($"Missing recovered HLSL for {stage} blob {program.BlobIndex}.");
@@ -56,30 +65,26 @@ internal static class LegacyDx11TessellationInterfaceLinker
                 contracts.Add(program, new(source, layouts, tessellation));
             }
 
-            if (stages.Values.All(slot => slot.SubPrograms.All(program => SameAbi(contracts[slot.SubPrograms[0]], contracts[program]))))
-                ValidateChain(stages.ToDictionary(pair => pair.Key, pair => contracts[pair.Value.SubPrograms[0]]));
+            if (routes.Values.All(route => route.Rows.Representatives.All(program =>
+                    SameAbi(contracts[route.Groups[0].Representative], contracts[program]))))
+                ValidateChain(routes.ToDictionary(pair => pair.Key, pair => contracts[pair.Value.Groups[0].Representative]));
             else
             {
-                var routes = stages.ToDictionary(pair => pair.Key, pair => LegacyDx11VariantRouting.BuildStage(pair.Value.SubPrograms));
                 var baseline = routes["Vertex"];
                 var keys = baseline.Groups.Select(group => group.Key).ToHashSet(StringComparer.Ordinal);
                 var names = LegacyDx11VariantRouting.EffectiveKeywordNames(keywordNames ?? [], pass);
-                if (routes.Values.Any(route => route.Groups.Any(group => group.Count() != 1) ||
-                        route.Groups[route.DefaultIndex].Key != baseline.Groups[baseline.DefaultIndex].Key ||
+                if (routes.Values.Any(route => route.Groups[route.DefaultIndex].Key != baseline.Groups[baseline.DefaultIndex].Key ||
                         !keys.SetEquals(route.Groups.Select(group => group.Key))) ||
                     stages.Values.Any(slot => !LegacyDx11VariantRouting.CanCatalogStage(slot, names)))
                     throw new InvalidDataException("Variant-dependent tessellation interfaces have no proven common keyword routing.");
                 var families = routes.ToDictionary(pair => pair.Key,
-                    pair => pair.Value.Groups.ToDictionary(group => group.Key, group => contracts[group.Single()], StringComparer.Ordinal));
+                    pair => pair.Value.Groups.ToDictionary(group => group.Key, group => contracts[group.Representative], StringComparer.Ordinal));
                 foreach (string key in keys)
                     ValidateChain(families.ToDictionary(pair => pair.Key, pair => pair.Value[key]));
                 result.VariantFamilies = keys.Count;
             }
-            foreach (var (program, contract) in contracts)
-            {
-                if (program.SourceCode != contract.Source) result.ChangedPrograms++;
-                program.SourceCode = contract.Source;
-            }
+            result.ChangedPrograms = LegacyDx11StageRowCanonicalizer.Commit(routes.Values.SelectMany(route => route.Groups),
+                contracts.ToDictionary(pair => pair.Key, pair => pair.Value.Source));
             result.Success = true;
             result.Status = "TESSELLATION_SOURCE_LINKED_NOT_COMPILED";
         }

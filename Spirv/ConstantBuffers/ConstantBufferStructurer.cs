@@ -83,13 +83,13 @@ internal sealed class ConstantBufferStructurer
     public string? GetResolvedBlockName(int set, int binding)
         => _resolvedBlockNames.TryGetValue((set, binding), out string? name) ? name : null;
 
-    public byte[] Rewrite(byte[] spirv, SerializedProgramData symbols)
+    public byte[] Rewrite(byte[] spirv, SerializedProgramData symbols, Func<int, int?>? declaredRegisters = null)
     {
         MergedUniforms = null;
         LastRewriteApplied = false;
         _resolvedBlockNames.Clear();
 
-        var context = new StructuringContext(spirv, symbols);
+        var context = new StructuringContext(spirv, symbols) { DeclaredRegisters = declaredRegisters };
         string? haltedAt = Schedule.Execute(context);
         MergedUniforms = context.MergedUniforms;
 
@@ -103,6 +103,7 @@ internal sealed class ConstantBufferStructurer
             _resolvedBlockNames[entry.Key] = entry.Value;
         }
 
+        SpirvModuleNormalizer.Normalize(context.Module, context.MergedUniforms);
         return context.Module.ToBytes();
     }
 

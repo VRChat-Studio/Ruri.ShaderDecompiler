@@ -341,6 +341,93 @@ public sealed class LegacyDx11InterfaceLinkerTests
     }
 
     [Fact]
+    public void EquivalentRowsLinkOnceAndCountChangedObjectsByReference()
+    {
+        var pass = Pass(Vertex(), Pixel("float3", "centroid"));
+        var rows = pass.ProgFragment!.SubPrograms;
+        var first = rows[0];
+        first.KeywordIndices = [2, 1];
+        var copy = new UnitySerializedSubProgram
+        {
+            Success = true, SourceCode = first.SourceCode, BlobIndex = first.BlobIndex, KeywordIndices = [1, 2],
+        };
+        rows.AddRange([copy, first]);
+        var result = LegacyDx11InterfaceLinker.Link(pass);
+        Assert.True(result.Success, result.Diagnostic);
+        Assert.Equal(1, result.CompatiblePairs);
+        Assert.Equal(1, result.WidenedFields);
+        Assert.Equal(2, result.ChangedPrograms);
+        Assert.Equal(first.SourceCode, copy.SourceCode);
+        Assert.Contains("centroid float4", copy.SourceCode);
+        Assert.Equal<ushort>([2, 1], first.KeywordIndices);
+        Assert.Same(first, rows[2]);
+    }
+
+    [Fact]
+    public void EquivalentDuplicatesPreserveProvenFamilies()
+    {
+        var pass = Pass(Vertex("float4", "centroid"), Pixel("float3", "centroid"), Pixel("float2", "sample"));
+        pass.ProgVertex!.SubPrograms.Add(new()
+        {
+            Success = true, BlobIndex = 6, KeywordIndices = [1], SourceCode = Vertex("float4", "sample"),
+        });
+        var rows = pass.ProgFragment!.SubPrograms;
+        rows.Add(new() { Success = true, BlobIndex = 11, KeywordIndices = [1], SourceCode = rows[1].SourceCode });
+        var result = LegacyDx11InterfaceLinker.Link(pass, null, ["UNUSED", "SAMPLE_MODE"]);
+        Assert.True(result.Success, result.Diagnostic);
+        Assert.Equal(2, result.CompatiblePairs);
+        Assert.Equal(2, result.VariantFamilies);
+        Assert.Equal(3, result.ChangedPrograms);
+        Assert.Equal(rows[1].SourceCode, rows[2].SourceCode);
+    }
+
+    [Theory]
+    [InlineData("index")]
+    [InlineData("source")]
+    [InlineData("blob")]
+    [InlineData("type")]
+    [InlineData("tier")]
+    [InlineData("requirements")]
+    [InlineData("extension")]
+    [InlineData("success")]
+    [InlineData("language")]
+    [InlineData("parameters")]
+    [InlineData("malformed")]
+    [InlineData("parameterBlob")]
+    [InlineData("completeParameterBlob")]
+    public void DuplicateConflictRollsBackEveryStage(string field)
+    {
+        var pass = Pass(Vertex(), Pixel("float3"), Pixel("float3"));
+        var rows = pass.ProgFragment!.SubPrograms;
+        var copy = new UnitySerializedSubProgram { Success = true, BlobIndex = 11, KeywordIndices = [1], SourceCode = rows[1].SourceCode };
+        rows.Add(copy);
+        switch (field)
+        {
+            case "index": copy.KeywordIndices.Add(1); break;
+            case "source": copy.SourceCode += " "; break;
+            case "blob": copy.BlobIndex++; break;
+            case "type": copy.GpuProgramType++; break;
+            case "tier": copy.ShaderHardwareTier++; break;
+            case "requirements": copy.ShaderRequirements++; break;
+            case "extension": copy.SourceFileExtension = ".hlsli"; break;
+            case "success": copy.Success = false; break;
+            case "language": copy.SourceLanguage = "glsl"; break;
+            case "parameters": copy.Parameters.TextureParameters.Add(new() { Name = "extra" }); break;
+            case "malformed": copy.Parameters.TextureParameters = null!; break;
+            case "parameterBlob": copy.ParameterBlobIndex = 42; break;
+            case "completeParameterBlob":
+                foreach (var row in rows.Skip(1))
+                    row.Parameters.ConstantBufferParameters.Add(new() { Name = "Full", Size = 16 });
+                rows[1].ParameterBlobIndex = 41;
+                copy.ParameterBlobIndex = 42;
+                break;
+            default: throw new ArgumentException(field);
+        }
+        AssertRollback(pass, field == "index" ? "DUPLICATE_KEYWORD_INDEX"
+            : "DUPLICATE_VARIANT_CONDITION: source selection is ambiguous");
+    }
+
+    [Fact]
     public void LateFailureRollsBackEntirePass()
     {
         string vertex = Vertex().Replace("static float4 gl_Position;", "static float dead;\nstatic float4 gl_Position;")
@@ -348,6 +435,8 @@ public sealed class LegacyDx11InterfaceLinkerTests
             .Replace("return stage_output;", "stage_output.dead = dead;\n    return stage_output;");
         // Fail during the last PS rewrite after planning pruning, flat propagation and widening.
         var pass = Pass(vertex, Pixel("float2", "nointerpolation"), "static float vrcrl_pad_TEXCOORD24;\n" + EmptyPixel);
+        var rows = pass.ProgFragment!.SubPrograms;
+        rows.Add(new() { Success = true, BlobIndex = rows[0].BlobIndex, SourceCode = rows[0].SourceCode });
         AssertRollback(pass, "PADDING_IDENTIFIER_COLLISION");
     }
 }

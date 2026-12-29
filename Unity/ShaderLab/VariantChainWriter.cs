@@ -81,7 +81,7 @@ internal static class VariantChainWriter
 
         foreach ((string stage, UnitySerializedProgram program) in pass.EnumerateProgramSlots())
         {
-            WriteStage(writer, names, stage, program.SubPrograms, subShaderIndex, passIndex, variants);
+            WriteStage(writer, names, stage, program, subShaderIndex, passIndex, variants);
         }
 
         writer.Line("ENDHLSL");
@@ -103,23 +103,20 @@ internal static class VariantChainWriter
         IndentedWriter writer,
         List<string> keywordNames,
         string stage,
-        List<UnitySerializedSubProgram> subPrograms,
+        UnitySerializedProgram program,
         int subShaderIndex,
         int passIndex,
         VariantFileSet variants)
     {
-        if (subPrograms.Count == 0)
+        if (program.SubPrograms.Count == 0)
         {
             return;
         }
 
         writer.Line($"// Stage: {stage}");
 
-        // One body is one body: it reads better where it stands than behind an #include into a
-        // folder holding a single file. More than one and they all become files -- what tells
-        // them apart is a keyword condition where there is one and the file name where there is
-        // not, but every one of them is written either way.
-        bool split = variants.IsSplitting && subPrograms.Count > 1;
+        var route = LegacyDx11VariantRouting.BuildStage(program);
+        bool split = variants.ShouldSplit(route.Groups);
 
         string? stageMacro = GetStageMacro(stage);
         if (stageMacro is not null)
@@ -129,21 +126,16 @@ internal static class VariantChainWriter
 
         // Only the keywords THIS stage uses, so a condition never mentions a
         // keyword the stage is indifferent to.
-        var route = LegacyDx11VariantRouting.BuildStage(subPrograms);
         List<ushort> stageKeywords = route.Keywords;
 
-        // Grouped by keyword set because that is what the #if chain branches on -- NOT to
-        // pick one of each. Every subprogram in a group is its own compile with its own
-        // bytecode blob and its own decompiled body, and all of them are emitted: a pass with
-        // sixteen programs writes sixteen. Keeping the first of each group threw fourteen of
-        // those sixteen away and reported "done (16/16 passes)" while doing it.
+        // A proven duplicate has one body. Keep every compile of an ambiguous condition.
         var groups = route.Groups;
 
         if (groups.Count <= 1)
         {
             // One keyword set needs no #if chain around it -- but it can still hold many
             // compiles, and every one of them is written.
-            foreach (UnitySerializedSubProgram only in groups[0])
+            foreach (UnitySerializedSubProgram only in groups[0].EmittedRows)
             {
                 WriteVariantHeader(writer, stage, only, isCatchAll: false, split: split);
                 WriteBody(writer, stage, only, keywordNames, subShaderIndex, passIndex, variants, split);
@@ -177,12 +169,12 @@ internal static class VariantChainWriter
 
         for (int position = 0; position < emitOrder.Count; position++)
         {
-            IGrouping<string, UnitySerializedSubProgram> group = groups[emitOrder[position]];
+            var group = groups[emitOrder[position]];
             bool isLast = position == emitOrder.Count - 1;
 
             // The condition is the GROUP's -- every compile in it was built for the same
             // keyword set, which is exactly why they share a branch.
-            List<ushort> condition = group.First().KeywordIndices.ToList();
+            List<ushort> condition = group.Representative.KeywordIndices;
             string directive = position switch
             {
                 0 => "#if " + (KeywordSymbols.BuildCondition(keywordNames, stageKeywords, condition) ?? "1"),
@@ -192,7 +184,7 @@ internal static class VariantChainWriter
             writer.Line(directive);
 
             bool firstOfBranch = true;
-            foreach (UnitySerializedSubProgram compile in group)
+            foreach (UnitySerializedSubProgram compile in group.EmittedRows)
             {
                 WriteVariantHeader(writer, stage, compile, isLast && firstOfBranch, split);
                 WriteBody(writer, stage, compile, keywordNames, subShaderIndex, passIndex, variants, split);
