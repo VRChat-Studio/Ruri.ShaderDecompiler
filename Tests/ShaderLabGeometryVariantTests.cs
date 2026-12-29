@@ -661,6 +661,18 @@ public sealed partial class ShaderLabVariantTests
     }
 
     [Fact]
+    public void GeometryDuplicatesRequireMatchingBlobsEvenWithCompleteParameters()
+    {
+        var pass = Pass(GeometryFixture(["KEY"], [0, 1], g: 1));
+        var rows = pass.ProgGeometry!.SubPrograms;
+        rows.Add(Pass(GeometryFixture(["KEY"], [0, 1], g: 1)).ProgGeometry!.SubPrograms[1]);
+        foreach (var row in rows.Skip(1))
+            row.Parameters.ConstantBufferParameters.Add(new() { Name = "Full", Size = 16 });
+        rows[2].ParameterBlobIndex = 2;
+        Assert.StartsWith("DUPLICATE_VARIANT_CONDITION", AssertGeometryRollback(pass));
+    }
+
+    [Fact]
     public void OnlyFinalLinkedInterfacesCanBeScopedAndProofCannotGoStale()
     {
         var shader = GeometryFixture(["KEY"], [0, 1], g: 1);

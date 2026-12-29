@@ -43,7 +43,8 @@ internal static class LegacyDx11StageRowCanonicalizer
             if (members.Any(row => !row.Success || !string.Equals(row.SourceLanguage, "hlsl", StringComparison.OrdinalIgnoreCase)
                 || string.IsNullOrWhiteSpace(row.SourceCode) || row.Parameters is null
                 || !string.Equals(row.SourceCode, first.SourceCode, StringComparison.Ordinal)
-                || row.BlobIndex != first.BlobIndex || row.GpuProgramType != first.GpuProgramType
+                || row.BlobIndex != first.BlobIndex || row.ParameterBlobIndex != first.ParameterBlobIndex
+                || row.GpuProgramType != first.GpuProgramType
                 || row.ShaderHardwareTier != first.ShaderHardwareTier || row.ShaderRequirements != first.ShaderRequirements
                 || row.SourceFileExtension != first.SourceFileExtension || row.Parameters.DebugName != first.Parameters.DebugName))
                 return false;

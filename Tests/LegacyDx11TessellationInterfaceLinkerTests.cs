@@ -18,19 +18,30 @@ public sealed class LegacyDx11TessellationInterfaceLinkerTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void InvalidRowsFailBeforeUniformAbiOrEndpointRestoration(bool index)
+    [InlineData("source")]
+    [InlineData("index")]
+    [InlineData("completeParameterBlob")]
+    public void InvalidRowsFailBeforeUniformAbiOrEndpointRestoration(string field)
     {
         var pass = Pass();
         var rows = pass.ProgVertex!.SubPrograms;
-        if (index) rows[1].KeywordIndices = [1, 1];
-        else rows[1].SourceCode += " ";
+        switch (field)
+        {
+            case "index": rows[1].KeywordIndices = [1, 1]; break;
+            case "source": rows[1].SourceCode += " "; break;
+            case "completeParameterBlob":
+                foreach (var row in rows)
+                    row.Parameters.ConstantBufferParameters.Add(new() { Name = "Full", Size = 16 });
+                rows[0].ParameterBlobIndex = 1;
+                rows[1].ParameterBlobIndex = 2;
+                break;
+            default: throw new ArgumentException(field);
+        }
         var before = rows.Select(row => row.SourceCode).ToArray();
         var link = LegacyDx11InterfaceLinker.Link(pass, (_, _) => throw new InvalidOperationException());
         Assert.False(link.Success);
         Assert.Equal("PARTIAL", link.Status);
-        Assert.StartsWith(index ? "DUPLICATE_KEYWORD_INDEX" : "DUPLICATE_VARIANT_CONDITION", link.Diagnostic);
+        Assert.StartsWith(field == "index" ? "DUPLICATE_KEYWORD_INDEX" : "DUPLICATE_VARIANT_CONDITION", link.Diagnostic);
         Assert.Equal(link.Diagnostic, LegacyDx11InterfaceLinker.Link(pass).Diagnostic);
         Assert.Equal(0, link.ChangedPrograms);
         Assert.Equal(before, rows.Select(row => row.SourceCode));

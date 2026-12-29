@@ -930,10 +930,10 @@ public sealed partial class ShaderLabVariantTests
     }
 
     [Theory]
-    [InlineData(false, false, true)]
-    [InlineData(true, false, false)]
-    [InlineData(false, true, false)]
-    public void DuplicateParameterLayoutsRequireUnresolvedBlobs(bool partialCommon, bool partialRow, bool equivalent)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void DuplicateParameterLayoutsRequireMatchingBlobs(bool partialCommon, bool partialRow)
     {
         var shader = Binary();
         var stage = Pass(shader).ProgFragment!;
@@ -945,7 +945,9 @@ public sealed partial class ShaderLabVariantTests
                 StructParameters = [new() { VectorMembers = [new() { Name = "tint" }] }] }];
         rows[2].ParameterBlobIndex = 7;
         bool Proven() => LegacyDx11VariantRouting.ProveVariantFamilies(shader.ParsedForm.KeywordNames, Pass(shader)) is not null;
-        Assert.Equal(equivalent, Proven());
+        Assert.False(Proven());
+        rows[1].ParameterBlobIndex = 6;
+        Assert.False(Proven());
         rows[1].ParameterBlobIndex = 7;
         Assert.True(Proven());
         rows[2].Parameters.ConstantBufferParameters[0].StructParameters[0].VectorMembers[0].Index = 16;

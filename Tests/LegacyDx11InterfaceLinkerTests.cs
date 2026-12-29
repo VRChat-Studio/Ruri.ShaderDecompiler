@@ -394,6 +394,7 @@ public sealed class LegacyDx11InterfaceLinkerTests
     [InlineData("parameters")]
     [InlineData("malformed")]
     [InlineData("parameterBlob")]
+    [InlineData("completeParameterBlob")]
     public void DuplicateConflictRollsBackEveryStage(string field)
     {
         var pass = Pass(Vertex(), Pixel("float3"), Pixel("float3"));
@@ -414,6 +415,12 @@ public sealed class LegacyDx11InterfaceLinkerTests
             case "parameters": copy.Parameters.TextureParameters.Add(new() { Name = "extra" }); break;
             case "malformed": copy.Parameters.TextureParameters = null!; break;
             case "parameterBlob": copy.ParameterBlobIndex = 42; break;
+            case "completeParameterBlob":
+                foreach (var row in rows.Skip(1))
+                    row.Parameters.ConstantBufferParameters.Add(new() { Name = "Full", Size = 16 });
+                rows[1].ParameterBlobIndex = 41;
+                copy.ParameterBlobIndex = 42;
+                break;
             default: throw new ArgumentException(field);
         }
         AssertRollback(pass, field == "index" ? "DUPLICATE_KEYWORD_INDEX"
