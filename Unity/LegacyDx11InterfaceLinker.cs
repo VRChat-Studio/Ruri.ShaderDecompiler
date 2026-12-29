@@ -64,6 +64,7 @@ public static class LegacyDx11InterfaceLinker
         public string Key => System ? Semantic.ToUpperInvariant()
             : SemanticStem(Semantic).ToUpperInvariant() + SemanticIndex(Semantic).ToString(CultureInfo.InvariantCulture);
         public bool System => Semantic.StartsWith("SV_", StringComparison.OrdinalIgnoreCase);
+        public bool InterpolatedFloat => !System && BaseType == "float" && Mode != "nointerpolation";
         public string Type => BaseType + (Width == 1 ? "" : Width.ToString(CultureInfo.InvariantCulture));
         public string Declaration => (Modifiers.Length == 0 ? "" : Modifiers + " ") + Type + " " + Name + " : " + Semantic + ";";
     }
@@ -162,7 +163,7 @@ public static class LegacyDx11InterfaceLinker
                 && verifyCompleteSource?.Invoke() == true);
             if (consumers.Count == 0 || (unpaired > 0 && !completeSource.Value))
                 throw new Unsupported("UNPAIRED_VARIANT: no exact shared-keyword projection partner");
-            result.CompatiblePairs = consumers.Sum(pair => pair.Pixels.Count);
+            int compatiblePairs = consumers.Sum(pair => pair.Pixels.Count);
             var proofs = new List<LegacyDx11DeadOutputProof>();
             var flatProofs = new List<LegacyDx11FlatOutputProof>();
             foreach (var (vertex, compatiblePixels) in consumers)
@@ -240,6 +241,7 @@ public static class LegacyDx11InterfaceLinker
                 }
             }
             result.Success = true;
+            result.CompatiblePairs = compatiblePairs;
             result.PreservedUnpairedPrograms = unpaired;
             result.RequiresPairedCompilation = pairedCompilation;
             result.Status = familyCount == 0 ? "SOURCE_LINKED_NOT_COMPILED" : "VARIANT_FAMILIES_LINKED_NOT_COMPILED";
@@ -260,24 +262,36 @@ public static class LegacyDx11InterfaceLinker
     private static List<Field>? BuildLayout(IEnumerable<Model> models, out string? conflict)
     {
         conflict = null;
-        var union = new Dictionary<string, Field>(StringComparer.OrdinalIgnoreCase);
+        // A shared slot fixes type and width. Each PS chooses its own non-flat float
+        // interpolation. Keep the VS contract separate from the template for padding.
+        var union = new Dictionary<string, (Field Template, string? VertexMode)>(StringComparer.OrdinalIgnoreCase);
         foreach (Model model in models)
-        foreach (Field field in model.Fields.Where(field => !field.System && !model.Pruned.Contains(field.Key)))
+        foreach (Field field in model.Fields)
         {
-            if (!union.TryGetValue(field.Key, out Field? existing))
-                union.Add(field.Key, field);
-            else
+            if (field.System) continue;
+            string key = field.Key;
+            if (model.Pruned.Contains(key)) continue;
+            string? vertexMode = model.Vertex ? field.Mode : null;
+            if (!union.TryGetValue(key, out var slot))
             {
-                if (existing.BaseType != field.BaseType || existing.Mode != field.Mode)
-                {
-                    conflict = "PASS_UNION_CONFLICT: semantic " + field.Semantic + " has incompatible scalar type or interpolation";
-                    return null;
-                }
-                if (field.Width > existing.Width)
-                    union[field.Key] = existing with { Width = field.Width };
+                Field template = field.InterpolatedFloat && field.Modifiers.Length != 0
+                    ? field with { Modifiers = "", Mode = "" } : field;
+                union.Add(key, (template, vertexMode));
+                continue;
             }
+            Field existing = slot.Template;
+            if (existing.BaseType != field.BaseType || existing.Mode != (field.InterpolatedFloat ? "" : field.Mode)
+                || vertexMode != null && slot.VertexMode != null && vertexMode != slot.VertexMode)
+            {
+                conflict = "PASS_UNION_CONFLICT: semantic " + field.Semantic + " has incompatible scalar type or interpolation";
+                return null;
+            }
+            if (field.Width > existing.Width)
+                existing = existing with { Width = field.Width };
+            union[key] = (existing, slot.VertexMode ?? vertexMode);
         }
-        return union.Values.OrderBy(field => SemanticStem(field.Semantic), StringComparer.OrdinalIgnoreCase)
+        return union.Values.Select(slot => slot.Template)
+            .OrderBy(field => SemanticStem(field.Semantic), StringComparer.OrdinalIgnoreCase)
             .ThenBy(field => SemanticIndex(field.Semantic)).ToList();
     }
 
@@ -326,13 +340,22 @@ public static class LegacyDx11InterfaceLinker
             Field? output = vertex.Fields.SingleOrDefault(field => field.Key == input.Key);
             if (output is null || vertex.Pruned.Contains(input.Key))
                 throw new Unsupported("MISSING_PRODUCER: consumed pixel semantic " + input.Semantic);
-            if (output.BaseType != input.BaseType || output.Mode != input.Mode)
+            if (output.BaseType != input.BaseType || !CompatibleInterpolation(output, input))
                 throw new Unsupported("PAIR_TYPE_CONFLICT: consumed pixel semantic " + input.Semantic);
             uint available = (1u << output.Width) - 1;
             if ((pixel.ConsumedLanes[input.Key] & ~available) != 0)
                 throw new Unsupported("MISSING_PRODUCER_LANES: consumed pixel semantic " + input.Semantic
                     + " reads components outside the original vertex output width");
         }
+    }
+
+    private static bool CompatibleInterpolation(Field output, Field input)
+    {
+        // Called only for consumed inputs, after any unanimous flat propagation.
+        if (!input.System && input.BaseType is "int" or "uint" or "min16int" or "min16uint")
+            return output.Mode == "nointerpolation" && input.Mode == "nointerpolation";
+        // InterpolationMode normalizes an explicit linear qualifier to the default.
+        return output.Mode == input.Mode || output.Mode.Length == 0 && input.InterpolatedFloat;
     }
 
     private static Model Parse(UnitySerializedSubProgram program, bool vertex)
