@@ -22,7 +22,7 @@ internal static class PhysicalRegisterAdmission
         uint vector = plan.Block.ElementTypeId;
         uint scalar = context.Types.FloatTypeId;
         if (definitions.DefinitionOf(vector) is not { OpCode: OpTypeVector, WordCount: 4 } type
-            || type[2] != scalar || type[3] != 4 || plan.Layout.Members[1].ArrayElementTypeId != vector)
+            || type[2] != scalar || type[3] != 4)
             return false;
 
         int vectors = 0, splits = 0;
@@ -89,15 +89,19 @@ internal static class PhysicalRegisterAdmission
         stride = 0;
         var block = plan.Block;
         if (block.Symbol.IsPartialCB || block.Symbol.StructParameters is not [var declaration]
-            || plan.Layout.Members is not [var body, var tail]
-            || body.ByteOffset != 0 || body.Shape.Kind != MemberShapeKind.Struct
+            || plan.Layout.Members.Count is < 1 or > 2)
+            return false;
+
+        BlockMemberLayout body = plan.Layout.Members[0];
+        if (body.ByteOffset != 0
+            || plan.Layout.Members[0].Shape.Kind != MemberShapeKind.Struct
             || body.Shape.StructMembers is not { } children || body.Shape.ArrayLength < 2
             || declaration.StructSize != body.Shape.StructByteSize
             || declaration.VectorMembers.Length + declaration.MatrixMembers.Length != children.Count
             || plan.Layout.SerializedRegisterCount != body.RegisterCount
             || plan.Layout.RequiredRegisterCount != block.ArrayLength
-            || !tail.IsSynthesized || tail.RegisterOffset != body.RegisterCount
-            || tail.Shape.ArrayLength < 2 || tail.RegisterOffset + tail.Shape.ArrayLength != block.ArrayLength)
+            || plan.Layout.Members.Count == 1 && body.RegisterCount != block.ArrayLength
+            || plan.Layout.Members.Count == 2 && !ValidTail(plan.Layout.Members[1], body.RegisterCount, block.ArrayLength))
             return false;
 
         foreach (var child in children)
@@ -109,5 +113,11 @@ internal static class PhysicalRegisterAdmission
             stride += child.Shape.Columns;
         }
         return stride * 16 == declaration.StructSize;
+
+        static bool ValidTail(BlockMemberLayout tail, int bodyRegisters, int bufferRegisters)
+            => tail.IsSynthesized && tail.Shape is { Kind: MemberShapeKind.Vector, Rows: 4, Columns: 1 }
+                && tail.RegisterOffset == bodyRegisters
+                && tail.Shape.ArrayLength >= 1
+                && tail.RegisterOffset + tail.Shape.ArrayLength == bufferRegisters;
     }
 }

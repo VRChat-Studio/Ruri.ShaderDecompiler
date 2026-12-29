@@ -48,6 +48,60 @@ public sealed partial class StereoBufferTests
             Instruction(module, OpCompositeConstruct, 4, 70, 35, 35, 35, 35));
     }
 
+    private static SpirvModule SignedModularVertex(bool nested)
+    {
+        var module = ShiftedVertex(16, 128, 2);
+        if (nested)
+        {
+            var chain = module.Instructions.Single(i => i.OpCode == OpAccessChain);
+            var inner = module.Instructions.Single(i => i.OpCode == OpShiftRightLogical);
+            uint outer = module.AllocateId();
+            module.Instructions.Insert(module.Instructions.IndexOf(chain),
+                Instruction(module, OpShiftRightLogical, 5, outer, inner[2], inner[4]));
+            chain[5] = outer;
+        }
+
+        module.Instructions.Single(i => i.OpCode == OpTypeInt && i[1] == 5)[3] = 1;
+        return module;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SignedModularShiftsCanonicalizeDerivedArithmeticToUInt32(bool nested)
+    {
+        var module = SignedModularVertex(nested);
+        var symbols = nested
+            ? Vectors("Lights", 256, new VectorParameter("Colors", ShaderParamType.Float, 128, 8, 4))
+            : Vectors("Lights", 1024);
+        if (!nested)
+            symbols.ConstantBufferParameters[0].MatrixParameters =
+                [new("Views", ShaderParamType.Float, 512, 2, 4, 4)];
+        if (!nested)
+        {
+            module = ShiftedVertex(16, 128, 2);
+            module.Instructions.Single(i => i.OpCode == OpTypeInt && i[1] == 5)[3] = 1;
+        }
+        var result = new ConstantBufferStructurer().Rewrite(module.ToBytes(), symbols);
+        var rewritten = SpirvModule.Parse(result);
+        var definitions = ResultIdTable.Build(rewritten);
+        var constants = ConstantValueMap.Build(rewritten);
+        var uintType = Assert.Single(rewritten.Instructions, i => i.OpCode == OpTypeInt && i[2] == 32 && i[3] == 0)[1];
+        var chain = rewritten.Instructions.First(i => i.OpCode == OpAccessChain
+            && definitions.DefinitionOf(i[5])?.OpCode == OpBitwiseAnd);
+        var mask = definitions.DefinitionOf(chain[5])!;
+        Assert.Equal(OpBitwiseAnd, mask.OpCode);
+        Assert.Equal(uintType, mask[1]);
+        Assert.Equal(uintType, definitions.DefinitionOf(mask[3])![1]);
+        Assert.Equal(uintType, definitions.DefinitionOf(mask[4])![1]);
+        var cast = definitions.DefinitionOf(mask[3])!;
+        Assert.Equal(OpBitcast, cast.OpCode);
+        Assert.Equal(22u, cast[3]);
+        Assert.Equal(0x0fffffffu, constants.IdToValue[mask[4]]);
+        Assert.DoesNotContain(rewritten.Instructions, i => i.OpCode == OpShiftRightLogical);
+        ValidateIfAvailable(result, "spv1.0");
+    }
+
     [Fact]
     public void UnboundedByteAddressRecoversVectorWithoutInventingAnIndexBound()
     {

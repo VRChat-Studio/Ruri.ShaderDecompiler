@@ -10,15 +10,26 @@ namespace Ruri.ShaderTools.Tests;
 
 public sealed partial class StereoBufferTests
 {
-    private static SerializedProgramData InstanceSymbols(int stride)
+    private static SerializedProgramData InstanceSymbols(int stride, int arraySize = 2, int? serializedBytes = null)
     {
-        var symbols = Vectors("Instances", stride * 32);
+        var symbols = Vectors("Instances", serializedBytes ?? stride * 32);
         symbols.ConstantBufferParameters[0].StructParameters = stride == 7
-            ? [new("Props", 0, 2, 112, Enumerable.Range(0, 7)
+            ? [new("Props", 0, arraySize, 112, Enumerable.Range(0, 7)
                 .Select(i => new VectorParameter($"SH{i}", ShaderParamType.Float, i * 16, 4)).ToArray(), [])]
-            : [new("Props", 0, 2, 128, [], [
+            : [new("Props", 0, arraySize, 128, [], [
                 new("ObjectToWorld", ShaderParamType.Float, 0, 0, 4, 4),
                 new("WorldToObject", ShaderParamType.Float, 64, 0, 4, 4)])];
+        return symbols;
+    }
+
+    private static SerializedProgramData TwoPhysicalSymbols()
+    {
+        var symbols = InstanceSymbols(8);
+        var second = InstanceSymbols(8);
+        second.BufferBindingParameters[0] = new("Instances2", 1);
+        second.ConstantBufferParameters[0].Name = "Instances2";
+        symbols.BufferBindingParameters.Add(second.BufferBindingParameters[0]);
+        symbols.ConstantBufferParameters.Add(second.ConstantBufferParameters[0]);
         return symbols;
     }
 
@@ -179,6 +190,105 @@ public sealed partial class StereoBufferTests
         return module;
     }
 
+    private static SpirvModule FullInstanceReader(int stride, int arraySize, int serializedRegisters)
+    {
+        var input = MixedInstanceVertex(stride);
+        var symbols = InstanceSymbols(stride, arraySize, serializedRegisters * 16);
+        var result = new ConstantBufferStructurer().Rewrite(input.ToBytes(), symbols);
+        ValidateIfAvailable(result, "spv1.0");
+        return SpirvModule.Parse(result);
+    }
+
+    private static void AssertReaderStructure(SpirvModule module)
+    {
+        var ops = module.Instructions;
+        int firstFunction = ops.FindIndex(i => i.OpCode == OpFunction);
+        Assert.True(firstFunction > 0);
+        Assert.DoesNotContain(ops.Skip(firstFunction), i => i.OpCode is OpTypeArray or OpTypeStruct or OpTypeVector
+            or OpTypeMatrix or OpTypePointer or (ushort)Op.TypeFunction or OpConstant or OpConstantNull);
+
+        foreach (var merge in ops.Where(i => i.OpCode == (ushort)Op.SelectionMerge))
+        {
+            int index = ops.IndexOf(merge);
+            Assert.True(index + 1 < ops.Count);
+            Assert.Contains(ops[index + 1].OpCode, new[] { OpBranchConditional, OpSwitch });
+        }
+
+        var definitions = ResultIdTable.Build(module);
+        foreach (var op in ops.Where(i => i.OpCode is (ushort)Op.UDiv or (ushort)Op.UMod or OpISub))
+        {
+            Assert.Equal(op[1], definitions.DefinitionOf(op[3])![1]);
+            Assert.Equal(op[1], definitions.DefinitionOf(op[4])![1]);
+        }
+        foreach (var op in ops.Where(i => i.OpCode == (ushort)Op.ULessThan))
+        {
+            Assert.Equal(definitions.DefinitionOf(op[3])![1], definitions.DefinitionOf(op[4])![1]);
+        }
+    }
+
+    [Fact]
+    public void ZeroTailDenseArrayDispatchesWithoutAnEmptyArray()
+    {
+        var module = FullInstanceReader(8, 512, 4096);
+        var source = module.Instructions;
+        Assert.DoesNotContain(source, i => i.OpCode == OpTypeArray && ConstantValueMap.Build(module).TryGetValue(i[3], out uint length) && length == 0);
+        Assert.DoesNotContain(source, i => i.OpCode == OpMemberName && SpirvLiteral.ReadString(i.Words, 3).Contains("Unmapped", StringComparison.Ordinal));
+        AssertReaderStructure(module);
+        var loads = RegisterLoads(module, 4095);
+        Assert.Equal(4, loads.Length);
+        for (uint row = 0; row < 4; row++)
+            Assert.Equal(new uint[] { 0, 511, 1, row, 3 }, loads[row]);
+    }
+
+    [Fact]
+    public void SingleRegisterTailUsesTheFloat4MemberDirectly()
+    {
+        var module = FullInstanceReader(7, 585, 4095);
+        var loads = RegisterLoads(module, 4095);
+        Assert.Equal(new uint[] { 1 }, Assert.Single(loads));
+        AssertReaderStructure(module);
+    }
+
+    [Fact]
+    public void TwoPhysicalReadersAndNestedEntryControlFlowRemainStructured()
+    {
+        var module = MixedInstanceVertex(8, stereo: true);
+        var ops = module.Instructions;
+        var secondVectorChain = ops.Single(i => i.OpCode == OpAccessChain && i[3] == 51);
+        secondVectorChain[5] = 24;
+        uint scalarPointer = ops.Single(i => i.OpCode == OpTypePointer && i[2] == StorageClass.Uniform && i[3] == 3)[1];
+        var store = ops.Single(i => i.OpCode == OpStore);
+        uint scalarChain = module.AllocateId(), scalarValue = module.AllocateId();
+        uint scalarVector = module.AllocateId(), scalarSum = module.AllocateId();
+        ops.InsertRange(ops.IndexOf(store), [
+            Instruction(module, OpAccessChain, scalarPointer, scalarChain, 51, 6, 32, 33),
+            Instruction(module, OpLoad, 3, scalarValue, scalarChain),
+            Instruction(module, OpCompositeConstruct, 4, scalarVector, scalarValue, scalarValue, scalarValue, scalarValue),
+            Instruction(module, (ushort)Op.FAdd, 4, scalarSum, store[2], scalarVector),
+        ]);
+        store[2] = scalarSum;
+
+        uint boolType = module.AllocateId(), condition = module.AllocateId();
+        uint body = module.AllocateId(), merge = module.AllocateId();
+        module.AppendType(Instruction(module, OpTypeBool, boolType));
+        module.AppendType(Instruction(module, OpConstantTrue, boolType, condition));
+        ops.InsertRange(ops.IndexOf(ops.Single(i => i.WordCount >= 3 && i[2] == 62)), [
+            Instruction(module, (ushort)Op.SelectionMerge, merge, 0),
+            Instruction(module, OpBranchConditional, condition, body, merge),
+            Instruction(module, OpLabel, body),
+        ]);
+        int storeIndex = ops.IndexOf(store);
+        ops.InsertRange(storeIndex + 1, [Instruction(module, OpBranch, merge), Instruction(module, OpLabel, merge)]);
+
+        var result = new ConstantBufferStructurer().Rewrite(module.ToBytes(), TwoPhysicalSymbols());
+        ValidateIfAvailable(result, "spv1.0");
+        var rewritten = SpirvModule.Parse(result);
+        var calls = rewritten.Instructions.Where(i => i.OpCode == OpFunctionCall).ToArray();
+        Assert.Equal(4, calls.Length);
+        Assert.Equal(2, calls.Select(i => i[3]).Distinct().Count());
+        AssertReaderStructure(rewritten);
+    }
+
     [Fact]
     public void SevenRegisterByteWrapCanChangeTheSelectedField()
     {
@@ -277,6 +387,9 @@ public sealed partial class StereoBufferTests
     [InlineData("overlap")]
     [InlineData("partial")]
     [InlineData("padding")]
+    [InlineData("float1")]
+    [InlineData("float2")]
+    [InlineData("float3")]
     [InlineData("escape")]
     [InlineData("memory")]
     public void InstanceFallbackRejectsIncompleteLayoutsAndUnsafeUses(string defect)
@@ -292,6 +405,9 @@ public sealed partial class StereoBufferTests
             case "overlap": body.VectorMembers[1].Index = 0; break;
             case "partial": buffer.IsPartialCB = true; break;
             case "padding": body.VectorMembers[6].RowCount = 3; break;
+            case "float1": body.VectorMembers[0].RowCount = 1; break;
+            case "float2": body.VectorMembers[0].RowCount = 2; break;
+            case "float3": body.VectorMembers[0].RowCount = 3; break;
             case "escape":
                 ops.Insert(ops.FindIndex(i => i.OpCode == OpStore), Instruction(module, OpCopyObject, 11, 85, 60));
                 break;

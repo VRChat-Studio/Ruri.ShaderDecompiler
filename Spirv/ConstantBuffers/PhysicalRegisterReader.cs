@@ -56,12 +56,25 @@ internal static class PhysicalRegisterReader
         EmitOp(OpReturnValue, zero);
         EmitOp(OpLabel, withinBuffer);
 
-        uint withinStruct = module.AllocateId(), tail = module.AllocateId();
-        BranchBelow((uint)body.RegisterCount, withinStruct, tail);
-        EmitOp(OpLabel, tail);
-        uint offset = Binary(OpISub, number, register, Constant((uint)body.RegisterCount));
-        EmitOp(OpReturnValue, Read(vector, Constant(1), offset));
-        EmitOp(OpLabel, withinStruct);
+        bool hasTail = plan.Layout.Members.Count == 2;
+        if (hasTail)
+        {
+            uint withinStruct = module.AllocateId(), tail = module.AllocateId();
+            BranchBelow((uint)body.RegisterCount, withinStruct, tail);
+            EmitOp(OpLabel, tail);
+            uint tailValue;
+            if (plan.Layout.Members[1].Shape.ArrayLength == 1)
+            {
+                tailValue = Read(vector, Constant(1));
+            }
+            else
+            {
+                uint offset = Binary(OpISub, number, register, Constant((uint)body.RegisterCount));
+                tailValue = Read(vector, Constant(1), offset);
+            }
+            EmitOp(OpReturnValue, tailValue);
+            EmitOp(OpLabel, withinStruct);
+        }
 
         uint stride = (uint)body.Shape.StructElementStride / 16;
         uint instance = Binary((ushort)Op.UDiv, number, register, Constant(stride));

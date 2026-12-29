@@ -311,7 +311,7 @@ internal static class SlotExpressionDecomposer
         return true;
     }
 
-    private static bool IsUInt32(ResultIdTable definitions, uint typeId)
+    internal static bool IsUInt32(ResultIdTable definitions, uint typeId)
         => definitions.DefinitionOf(typeId) is { OpCode: SpvOpCode.OpTypeInt, WordCount: 4 } type
             && type[2] == 32 && type[3] == 0;
 
