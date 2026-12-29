@@ -50,6 +50,12 @@ internal static class ComponentReadLoweringStage
             if (instruction.OpCode == SpvOpCode.OpLoad && instruction.WordCount >= 4
                 && context.RetargetedChains.TryGetValue(instruction[3], out RetargetedChain? chain))
             {
+                if (chain.Plan.RegisterReaderId != 0)
+                {
+                    index += PhysicalRegisterReader.ReplaceLoad(context.Module, index, chain, instruction);
+                    continue;
+                }
+
                 if (chain.Translation is { MatrixColumn: { } column, Indices: var prefix })
                 {
                     index += GatherColumn(context, index, chain, prefix, column, instruction);

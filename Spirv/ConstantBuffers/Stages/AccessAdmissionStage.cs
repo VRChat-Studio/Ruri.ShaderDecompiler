@@ -34,8 +34,15 @@ internal static class AccessAdmissionStage
         {
             if (!AllChainsRewritable(context, uses, live, definitions, plan, out string? failure))
             {
-                context.Note(plan, $"rewrite validation failed: {failure}");
-                continue;
+                if (!PhysicalRegisterAdmission.CanDispatch(context, plan, uses, live, definitions))
+                {
+                    context.Note(plan, $"rewrite validation failed: {failure}");
+                    continue;
+                }
+
+                plan.ComponentReads.Clear();
+                plan.RegisterReaderId = context.Module.AllocateId();
+                context.Note(plan, "using physical register dispatch for mixed instance reads");
             }
 
             survived.Add(plan);

@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Ruri.ShaderTools.Pipeline.Naming;
 using Ruri.ShaderTools.Spirv;
+using Ruri.ShaderTools.Spirv.ConstantBuffers;
 using Ruri.ShaderTools.Spirv.Interstage;
 using Ruri.ShaderTools.Spirv.SymbolInjection;
 using Silk.NET.SPIRV;
@@ -197,7 +198,7 @@ internal static class HlslGeometrySystemInputs
         Plan? plan = needsPlan ? new Plan(inputs.Values.ToArray(), invocations,
             GeometryVertexInput.Analyze(module, entryId, inputTypes, definitions, inputs.Keys),
             inputTypes.Count == inputs.Count) : null;
-        OrderBufferArrays(module, definitions);
+        BufferDeclarations.Order(module, id => definitions.GetValueOrDefault(id));
 
         // Share a pointer declaration for equal scalar types, before the first use.
         var privatePointers = new Dictionary<uint, uint>();
@@ -271,70 +272,6 @@ internal static class HlslGeometrySystemInputs
             case OpFunction: return false; // Function Control is a literal.
             // A retired pointer cannot be the source of even a well-typed load.
             default: return HasUnsupportedUse(i, id, 0);
-        }
-    }
-
-    // Emit each declaration at its first use. An array can already precede
-    // the struct while its length constant still follows both declarations.
-    private static void OrderBufferArrays(SpirvModule module, Dictionary<uint, SpirvInstruction> definitions)
-    {
-        var ordered = new List<SpirvInstruction>(module.Instructions.Count);
-        var emitted = new HashSet<SpirvInstruction>();
-        var visiting = new HashSet<SpirvInstruction>();
-        // Function bodies cannot contain declarations that need sorting.
-        int end = module.Instructions.FindIndex(i => i.OpCode == OpFunction);
-        for (int index = 0; index < end; index++)
-        {
-            var inst = module.Instructions[index];
-            if (inst.OpCode is OpTypeArray or OpTypeStruct or OpTypeVector or OpTypeMatrix or OpConstant or OpSpecConstant)
-                EmitType(inst);
-            else if (emitted.Add(inst))
-                ordered.Add(inst);
-        }
-        if (ordered.Count != end)
-            throw new InvalidOperationException("Buffer type dependency outside the declaration section.");
-        for (int index = 0; index < end; index++) module.Instructions[index] = ordered[index];
-
-        void Dependency(uint id)
-        {
-            if (!definitions.TryGetValue(id, out var dependency))
-                throw new InvalidOperationException($"Undefined buffer dependency %{id}.");
-            EmitType(dependency);
-        }
-
-        void EmitType(SpirvInstruction type)
-        {
-            if (emitted.Contains(type)) return;
-            if (!visiting.Add(type) || visiting.Count > 256)
-                throw new InvalidOperationException("Cyclic or excessively nested buffer type dependency.");
-            switch (type.OpCode)
-            {
-                case OpTypeStruct:
-                    foreach (uint member in type.Words[2..])
-                    {
-                        // Forward pointer declarations can legally break a recursive struct cycle.
-                        if (definitions.GetValueOrDefault(member)?.OpCode != OpTypePointer) Dependency(member);
-                    }
-                    break;
-                case OpTypeArray when type.WordCount == 4:
-                    Dependency(type[2]);
-                    Dependency(type[3]);
-                    break;
-                case OpTypeVector or OpTypeMatrix when type.WordCount == 4:
-                    Dependency(type[2]);
-                    break;
-                case OpConstant or OpSpecConstant when type.WordCount >= 4:
-                    Dependency(type[1]);
-                    break;
-                case OpTypeFloat when type.WordCount is 3 or 4:
-                case OpTypeInt when type.WordCount == 4:
-                case OpTypeBool when type.WordCount == 2:
-                    break;
-                default: throw new InvalidOperationException("Malformed or unsupported forward buffer type dependency.");
-            }
-            visiting.Remove(type);
-            emitted.Add(type);
-            ordered.Add(type);
         }
     }
 
