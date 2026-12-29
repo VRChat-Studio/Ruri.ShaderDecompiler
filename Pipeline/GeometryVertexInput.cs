@@ -37,8 +37,7 @@ internal sealed record GeometryVertexInput(string Primitive, int Count)
         return types;
     }
 
-    public static GeometryVertexInput Analyze(SpirvModule module, uint entryId,
-        Dictionary<uint, uint> inputTypes, Dictionary<uint, SpirvInstruction> definitions, IEnumerable<uint> systemIds)
+    public static GeometryVertexInput Topology(SpirvModule module, uint entryId)
     {
         GeometryVertexInput? topology = null;
         foreach (var mode in module.Instructions)
@@ -59,17 +58,30 @@ internal sealed record GeometryVertexInput(string Primitive, int Count)
                 throw new InvalidOperationException("Malformed or duplicate geometry input topology.");
             topology = input;
         }
-        if (topology == null) throw new InvalidOperationException("Missing geometry input topology.");
+        return topology ?? throw new InvalidOperationException("Missing geometry input topology.");
+    }
 
+    public static uint ArrayLength(SpirvInstruction? length, Func<uint, SpirvInstruction?> definition)
+    {
+        if (length is not { OpCode: OpConstant, WordCount: 4 or 5 } ||
+            definition(length[1]) is not { OpCode: OpTypeInt, WordCount: 4 } integer ||
+            integer[3] > 1 || integer[2] is not (8 or 16 or 32 or 64) ||
+            length.WordCount != (integer[2] == 64 ? 5 : 4) ||
+            length[3] == 0 || length.WordCount == 5 && length[4] != 0 ||
+            (ulong)length[3] >= 1UL << (int)Math.Min(32u, integer[2] - integer[3]))
+            throw new InvalidOperationException("Invalid geometry input array length.");
+        return length[3];
+    }
+
+    public static GeometryVertexInput Analyze(SpirvModule module, uint entryId,
+        Dictionary<uint, uint> inputTypes, Dictionary<uint, SpirvInstruction> definitions, IEnumerable<uint> systemIds)
+    {
+        var topology = Topology(module, entryId);
         foreach (uint id in inputTypes.Keys.Except(systemIds))
         {
             if (definitions.GetValueOrDefault(inputTypes[id]) is not { OpCode: OpTypeArray, WordCount: 4 } array
                 || !definitions.ContainsKey(array[2])
-                || definitions.GetValueOrDefault(array[3]) is not { OpCode: OpConstant } length
-                || definitions.GetValueOrDefault(length[1]) is not { OpCode: OpTypeInt, WordCount: 4 } integer
-                || integer[3] > 1 || integer[2] is not (8 or 16 or 32 or 64)
-                || length.WordCount != (integer[2] == 64 ? 5 : 4)
-                || length[3] != topology.Count || length.WordCount == 5 && length[4] != 0)
+                || ArrayLength(definitions.GetValueOrDefault(array[3]), id => definitions.GetValueOrDefault(id)) != topology.Count)
                 throw new InvalidOperationException("Invalid geometry vertex input array or topology.");
         }
         return topology;
@@ -173,7 +185,7 @@ internal sealed record GeometryVertexInput(string Primitive, int Count)
             throw new InvalidOperationException("Expected geometry helper to receive the primitive array from main.");
     }
 
-    private static string FunctionBody(string mask, Match definition)
+    internal static string FunctionBody(string mask, Match definition)
     {
         int start = definition.Index + definition.Length, depth = 1;
         for (int i = start; i < mask.Length; i++)

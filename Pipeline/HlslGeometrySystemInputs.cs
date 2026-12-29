@@ -37,7 +37,7 @@ internal static class HlslGeometrySystemInputs
         GeometryVertexInput Topology, bool Stripped = false);
 
     public static (byte[] Spirv, Plan? Plan) Lower(byte[] bytes, IReadOnlyDictionary<uint, uint>? mergedUniforms = null,
-        string? entryName = null)
+        string? entryName = null, bool positionLowered = false)
     {
         var words = MemoryMarshal.Cast<byte, uint>(bytes.AsSpan());
         if (words.Length < SpirvModule.HeaderWordCount || bytes.Length % sizeof(uint) != 0 || words[0] != SpirvModule.MagicNumber)
@@ -108,7 +108,8 @@ internal static class HlslGeometrySystemInputs
             throw new InvalidOperationException("Single-entry geometry module required for system input lowering.");
         }
         bool needsPlan = decorations.Count != 0 || inputTypes.Count == 0;
-        if (!needsPlan && mergedUniforms == null) return (bytes, null);
+        // A Position-only rewrite still needs declaration ordering and global Nop cleanup.
+        if (!needsPlan && mergedUniforms == null && !positionLowered) return (bytes, null);
         if (definitions.GetValueOrDefault(entryId)?.OpCode != OpFunction)
             throw new InvalidOperationException("Missing geometry entry function.");
         var inputs = new Dictionary<uint, Input>();
@@ -191,6 +192,8 @@ internal static class HlslGeometrySystemInputs
             interfaceIds = RepairUniformInterface(module, mergedUniforms, interfaceIds, storage, referenced);
         if (interfaceIds.Distinct().Count() != interfaceIds.Length || interfaceIds.Any(id => !storage.ContainsKey(id)))
             throw new InvalidOperationException("Invalid geometry entry interface.");
+        // A GS may execute multiple times without reading InvocationId.
+        needsPlan |= positionLowered && invocations is > 1;
         Plan? plan = needsPlan ? new Plan(inputs.Values.ToArray(), invocations,
             GeometryVertexInput.Analyze(module, entryId, inputTypes, definitions, inputs.Keys),
             inputTypes.Count == inputs.Count) : null;
@@ -431,7 +434,7 @@ internal static class HlslGeometrySystemInputs
 
     // Preserve offsets for edits to the original text, including CRLF and
     // comments between attributes. Ignore apparent declarations in literals.
-    private static string Mask(string source)
+    internal static string Mask(string source)
     {
         char[] mask = source.ToCharArray();
         for (int i = 0; i < source.Length;)

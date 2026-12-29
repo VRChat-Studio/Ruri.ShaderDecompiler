@@ -1,222 +1,236 @@
-using System;
-using System.Buffers.Binary;
-using System.Collections.Generic;
-using System.Linq;
+using System.Text;
+using System.Text.RegularExpressions;
+using Ruri.ShaderTools.Spirv;
+using Ruri.ShaderTools.Spirv.Analysis;
+using static Ruri.ShaderTools.Spirv.SpvOpCode;
+using BuiltIn = Silk.NET.SPIRV.BuiltIn;
+using ExecutionModel = Silk.NET.SPIRV.ExecutionModel;
 
 namespace Ruri.ShaderTools.Pipeline;
 
 /// <summary>
-/// spirv-cross HLSL SM50 throws "Unsupported builtin in HLSL." when a geometry
-/// shader declares an Input variable with BuiltIn Position (0). Lower that
-/// single vertex-array BuiltIn Position input to a fresh unused Location
-/// decoration in a temporary SPIR-V buffer for emission, then restore its
-/// field semantic inside struct SPIRV_Cross_Input back to SV_Position.
+/// SPIRV-Cross cannot emit a geometry Input BuiltIn Position in HLSL. Give
+/// the vertex array a free location in the emission copy and restore its
+/// semantic inside SPIRV_Cross_Input after compilation.
 /// </summary>
 internal static class LegacyDx11GeometryPositionInput
 {
-    private const ushort OpEntryPoint = 15;
-    private const ushort OpTypeFloat = 22;
-    private const ushort OpTypeVector = 23;
-    private const ushort OpTypeArray = 28;
-    private const ushort OpTypeStruct = 30;
-    private const ushort OpTypePointer = 32;
-    private const ushort OpVariable = 59;
-    private const ushort OpDecorate = 71;
-    private const ushort OpMemberDecorate = 72;
-
-    private const uint ExecutionModelGeometry = 3;
-    private const uint StorageClassInput = 1;
-    private const uint DecorationLocation = 30;
-    private const uint DecorationBuiltIn = 11;
-    private const uint BuiltInPosition = 0;
-
-    public static (byte[] Spirv, uint? SentinelLocation) Lower(byte[] bytes)
+    public static (byte[] Spirv, uint? SentinelLocation) Lower(byte[] bytes, string? entryName = null)
     {
-        if (bytes.Length < 20 || bytes.Length % 4 != 0 || Read(bytes, 0) != 0x07230203)
-            throw new ArgumentException("Malformed SPIR-V header or byte length.");
+        if (bytes.Length % sizeof(uint) != 0)
+            throw new ArgumentException("Malformed SPIR-V byte length.");
+        var reader = new SpirvModule.InstructionReader(SpirvModule.ReadWords(bytes));
+        if (!reader.ReadToEnd())
+            throw new ArgumentException("Malformed SPIR-V instruction length.");
 
-        var instructions = new List<(int Start, int Words, ushort Op)>();
-        for (int offset = 20; offset < bytes.Length;)
+        var module = SpirvModule.Parse(bytes);
+        var ops = module.Instructions;
+        var entries = ops.Where(i => i.OpCode == OpEntryPoint).ToList();
+        var entry = entries.FirstOrDefault(i => i.WordCount >= 4 && i[1] == (uint)ExecutionModel.Geometry &&
+            (entryName == null || Encoding.UTF8.GetString(SpirvLiteral.EntryPointName(i.Words, out _)) == entryName));
+        if (entry == null) return (bytes, null);
+
+        // InterstageSlotAssigner already repaired missing references from the call tree.
+        // Ignore globals outside this interface, including other entries' input blocks.
+        SpirvLiteral.EntryPointName(entry.Words, out int start);
+        var selected = entry.Words[start..].ToArray().ToHashSet();
+        var definitions = ResultIdTable.Build(module);
+        var inputs = new Dictionary<uint, uint>();
+        foreach (uint id in selected)
         {
-            uint header = Read(bytes, offset);
-            int words = (int)(header >> 16);
-            if (words < 1 || words > (bytes.Length - offset) / 4)
-                throw new ArgumentException("Malformed SPIR-V instruction length.");
-            instructions.Add((offset, words, (ushort)(header & 0xffffu)));
-            offset += words * 4;
+            if (definitions.DefinitionOf(id) is not { OpCode: OpVariable, WordCount: >= 4 } variable ||
+                variable[3] != StorageClass.Input) continue;
+            if (definitions.DefinitionOf(variable[1]) is not { OpCode: OpTypePointer, WordCount: 4 } ptr ||
+                ptr[2] != StorageClass.Input)
+                throw new InvalidOperationException("Geometry Input OpVariable does not reference an Input OpTypePointer.");
+            inputs.Add(id, ptr[3]);
         }
 
-        var entries = instructions.Where(i => i.Op == OpEntryPoint).ToList();
-        if (!entries.Any(i => i.Words >= 4 && Read(bytes, i.Start + 4) == ExecutionModelGeometry))
-            return (bytes, null);
-
-        var float32Types = new HashSet<uint>();
-        var vec4Types = new HashSet<uint>();
-        var arrayElementTypes = new Dictionary<uint, uint>();
-        var structTypes = new HashSet<uint>();
-        var inputPointerPointees = new Dictionary<uint, uint>();
-        var inputVariablePointees = new Dictionary<uint, uint>();
-        var builtInPositionMemberStructs = new HashSet<uint>();
-        var builtInPositionDecorations = new List<(int Start, uint Target)>();
-        var inputLocations = new HashSet<uint>();
-        var allLocations = new Dictionary<uint, List<uint>>();
-        uint maxLocation = 0;
-        bool hasAnyLocation = false;
-
-        foreach (var inst in instructions)
+        // Only the outermost array is indexed by the vertex number. Inner arrays
+        // consume consecutive locations just like matrix columns.
+        uint Element(uint type) => definitions.DefinitionOf(type) is { OpCode: OpTypeArray, WordCount: 4 } array
+            ? array[2] : type;
+        var elements = inputs.Values.Select(Element).ToHashSet();
+        var inputGroups = new HashSet<uint>();
+        foreach (var group in ops)
         {
-            if (inst.Op == OpTypeFloat && inst.Words >= 3 && Read(bytes, inst.Start + 8) == 32)
-            {
-                float32Types.Add(Read(bytes, inst.Start + 4));
-            }
-            else if (inst.Op == OpTypeVector && inst.Words == 4
-                && float32Types.Contains(Read(bytes, inst.Start + 8))
-                && Read(bytes, inst.Start + 12) == 4)
-            {
-                vec4Types.Add(Read(bytes, inst.Start + 4));
-            }
-            else if (inst.Op == OpTypeArray && inst.Words == 4)
-            {
-                arrayElementTypes[Read(bytes, inst.Start + 4)] = Read(bytes, inst.Start + 8);
-            }
-            else if (inst.Op == OpTypeStruct && inst.Words >= 2)
-            {
-                structTypes.Add(Read(bytes, inst.Start + 4));
-            }
-            else if (inst.Op == OpTypePointer && inst.Words == 4 && Read(bytes, inst.Start + 8) == StorageClassInput)
-            {
-                inputPointerPointees[Read(bytes, inst.Start + 4)] = Read(bytes, inst.Start + 12);
-            }
-            else if (inst.Op == OpVariable && inst.Words >= 4 && Read(bytes, inst.Start + 12) == StorageClassInput)
-            {
-                uint pointerTypeId = Read(bytes, inst.Start + 4);
-                uint varId = Read(bytes, inst.Start + 8);
-                if (!inputPointerPointees.TryGetValue(pointerTypeId, out uint pointeeTypeId))
-                    throw new InvalidOperationException("Geometry Input OpVariable does not reference an Input OpTypePointer.");
-                inputVariablePointees[varId] = pointeeTypeId;
-            }
-            else if (inst.Op == OpDecorate && inst.Words == 4)
-            {
-                uint target = Read(bytes, inst.Start + 4);
-                uint decoration = Read(bytes, inst.Start + 8);
-                uint value = Read(bytes, inst.Start + 12);
-                if (decoration == DecorationBuiltIn && value == BuiltInPosition)
-                {
-                    builtInPositionDecorations.Add((inst.Start, target));
-                }
-                else if (decoration == DecorationLocation)
-                {
-                    if (!allLocations.TryGetValue(target, out var locs))
-                    {
-                        locs = new List<uint>();
-                        allLocations[target] = locs;
-                    }
-                    locs.Add(value);
-                }
-            }
-            else if (inst.Op == OpMemberDecorate && inst.Words == 5
-                && Read(bytes, inst.Start + 12) == DecorationBuiltIn
-                && Read(bytes, inst.Start + 16) == BuiltInPosition)
-            {
-                builtInPositionMemberStructs.Add(Read(bytes, inst.Start + 4));
-            }
+            if (group.OpCode is not (OpGroupDecorate or OpGroupMemberDecorate)) continue;
+            bool member = group.OpCode == OpGroupMemberDecorate;
+            int step = member ? 2 : 1;
+            if (group.WordCount < 2 + step || group.WordCount % step != 0 ||
+                definitions.DefinitionOf(group[1])?.OpCode != OpDecorationGroup)
+                throw new InvalidOperationException("Invalid geometry decoration group.");
+            for (int i = 2; i < group.WordCount; i += step)
+                if (member ? elements.Contains(group[i]) : inputs.ContainsKey(group[i]))
+                    inputGroups.Add(group[1]);
         }
+        if (ops.Any(i => i.OpCode == OpDecorate && i.WordCount == 4 && inputGroups.Contains(i[1]) &&
+            i[2] == Decoration.BuiltIn && i[3] == (uint)BuiltIn.Position))
+            throw new InvalidOperationException("Unsupported grouped geometry Input BuiltIn Position.");
+        if (ops.Any(i => i.OpCode == OpMemberDecorate && i.WordCount == 5 && elements.Contains(i[1]) &&
+            i[3] == Decoration.BuiltIn && i[4] == (uint)BuiltIn.Position))
+            throw new InvalidOperationException("Unsupported geometry Input struct block carrying BuiltIn Position.");
 
-        foreach (var kv in inputVariablePointees)
-        {
-            uint pointee = kv.Value;
-            uint candidateStruct = arrayElementTypes.TryGetValue(pointee, out uint elem) ? elem : pointee;
-            if (structTypes.Contains(candidateStruct) && builtInPositionMemberStructs.Contains(candidateStruct))
-                throw new InvalidOperationException("Unsupported geometry Input struct block carrying BuiltIn Position.");
-            if (allLocations.TryGetValue(kv.Key, out var locs))
-            {
-                foreach (uint loc in locs)
-                {
-                    inputLocations.Add(loc);
-                    if (!hasAnyLocation || loc > maxLocation)
-                    {
-                        maxLocation = loc;
-                        hasAnyLocation = true;
-                    }
-                }
-            }
-        }
-
-        var inputBuiltInPositions = builtInPositionDecorations
-            .Where(d => inputVariablePointees.ContainsKey(d.Target))
-            .ToList();
-
-        if (inputBuiltInPositions.Count == 0)
-            return (bytes, null);
-        if (entries.Count != 1 || entries[0].Words < 4)
+        var positions = ops.Where(i => i.OpCode == OpDecorate && i.WordCount == 4 && inputs.ContainsKey(i[1]) &&
+            i[2] == Decoration.BuiltIn && i[3] == (uint)BuiltIn.Position).ToList();
+        if (positions.Count == 0) return (bytes, null);
+        if (entries.Count != 1)
             throw new InvalidOperationException("Single-entry geometry module required for BuiltIn Position input lowering.");
-        if (inputBuiltInPositions.Count != 1)
+        if (positions.Count != 1)
             throw new InvalidOperationException("Multiple geometry Input BuiltIn Position variables are not supported.");
 
-        var match = inputBuiltInPositions[0];
-        if (allLocations.ContainsKey(match.Target))
-            throw new InvalidOperationException("Geometry Input BuiltIn Position variable already carries a Location decoration.");
-
-        uint pointeeType = inputVariablePointees[match.Target];
-        if (!arrayElementTypes.TryGetValue(pointeeType, out uint elemType) || !vec4Types.Contains(elemType))
+        var match = positions[0];
+        if (definitions.DefinitionOf(inputs[match[1]]) is not { OpCode: OpTypeArray, WordCount: 4 } array ||
+            definitions.DefinitionOf(array[2]) is not { OpCode: OpTypeVector, WordCount: 4 } vector || vector[3] != 4 ||
+            definitions.DefinitionOf(vector[2]) is not { OpCode: OpTypeFloat, WordCount: 3 } scalar || scalar[2] != 32)
             throw new InvalidOperationException("Geometry Input BuiltIn Position variable must have array-of-float4 pointee type.");
 
-        uint sentinelLocation = hasAnyLocation ? checked(maxLocation + 1) : 0u;
-        while (inputLocations.Contains(sentinelLocation))
-            sentinelLocation = checked(sentinelLocation + 1);
+        var topology = GeometryVertexInput.Topology(module, entry[2]);
+        foreach (uint type in inputs.Values)
+            if (definitions.DefinitionOf(type) is { OpCode: OpTypeArray, WordCount: 4 } outer &&
+                GeometryVertexInput.ArrayLength(definitions.DefinitionOf(outer[3]), definitions.DefinitionOf) != topology.Count)
+                throw new InvalidOperationException("Geometry input array length does not match topology.");
 
-        var rewritten = (byte[])bytes.Clone();
-        BinaryPrimitives.WriteUInt32LittleEndian(rewritten.AsSpan(match.Start + 8, 4), DecorationLocation);
-        BinaryPrimitives.WriteUInt32LittleEndian(rewritten.AsSpan(match.Start + 12, 4), sentinelLocation);
-        return (rewritten, sentinelLocation);
+        var spans = new LocationSpans(definitions);
+        var ranges = new List<(uint Start, uint End)>();
+        // Component-packed inputs can legitimately share a location.
+        bool packed = ops.Any(i => i.OpCode == OpDecorate && i.WordCount >= 3 &&
+            i[2] == Decoration.Component && (inputs.ContainsKey(i[1]) || inputGroups.Contains(i[1])) ||
+            i.OpCode == OpMemberDecorate && i.WordCount >= 4 && i[3] == Decoration.Component && elements.Contains(i[1]));
+        uint next = 0;
+        void Reserve(uint location, uint type)
+        {
+            uint end = checked(location + spans.Count(type));
+            ranges.Add((location, end));
+            next = Math.Max(next, end);
+        }
+
+        foreach (var op in ops)
+        {
+            if (op.OpCode == OpDecorate && op.WordCount == 4 && op[2] == Decoration.Location)
+            {
+                if (op[1] == match[1])
+                    throw new InvalidOperationException("Geometry Input BuiltIn Position variable already carries a Location decoration.");
+                if (inputs.TryGetValue(op[1], out uint type))
+                    Reserve(op[3], Element(type));
+                else if (inputGroups.Contains(op[1]))
+                    throw new InvalidOperationException("Unsupported grouped geometry Location decoration.");
+            }
+            else if (op.OpCode == OpMemberDecorate && op.WordCount == 5 &&
+                op[3] == Decoration.Location && elements.Contains(op[1]))
+            {
+                var block = definitions.DefinitionOf(op[1]);
+                if (block is not { OpCode: OpTypeStruct } || op[2] >= block.WordCount - 2)
+                    throw new InvalidOperationException("Invalid geometry input member Location.");
+                Reserve(op[4], block[2 + (int)op[2]]);
+            }
+        }
+
+        if (!packed)
+        {
+            ranges.Sort();
+            for (int i = 1; i < ranges.Count; i++)
+                if (ranges[i].Start < ranges[i - 1].End)
+                    throw new InvalidOperationException("Overlapping geometry input Locations.");
+        }
+
+        match[2] = Decoration.Location;
+        match[3] = next;
+        return (module.ToBytes(), next);
+    }
+
+    private sealed class LocationSpans(ResultIdTable definitions)
+    {
+        private readonly Dictionary<uint, uint> _counts = new();
+        private readonly HashSet<uint> _visiting = new();
+
+        public uint Count(uint type)
+        {
+            if (_counts.TryGetValue(type, out uint cached)) return cached;
+            if (!_visiting.Add(type) || _visiting.Count > 65 || !definitions.TryGetDefinition(type, out var t))
+                throw new InvalidOperationException("Cyclic or invalid geometry input type dependency.");
+            uint count = Measure(t);
+            _visiting.Remove(type);
+            return _counts[type] = count;
+        }
+
+        private static bool IsScalar(SpirvInstruction? t) =>
+            t is { OpCode: OpTypeFloat, WordCount: 3 } && t[2] is 16 or 32 or 64 ||
+            t is { OpCode: OpTypeInt, WordCount: 4 } && t[2] is 8 or 16 or 32 or 64 && t[3] <= 1;
+
+        private uint Measure(SpirvInstruction t)
+        {
+            checked
+            {
+                switch (t.OpCode)
+                {
+                    case OpTypeInt or OpTypeFloat when IsScalar(t):
+                        return 1;
+                    case OpTypeVector when t.WordCount == 4 && t[3] is >= 2 and <= 4 &&
+                        definitions.DefinitionOf(t[2]) is { } component && IsScalar(component):
+                        return component[2] == 64 && t[3] > 2 ? 2u : 1u;
+                    case OpTypeMatrix when t.WordCount == 4 && t[3] is >= 2 and <= 4 &&
+                        definitions.DefinitionOf(t[2]) is { OpCode: OpTypeVector, WordCount: 4 } column &&
+                        definitions.DefinitionOf(column[2])?.OpCode == OpTypeFloat:
+                        return t[3] * Count(t[2]);
+                    case OpTypeArray when t.WordCount == 4:
+                        return GeometryVertexInput.ArrayLength(definitions.DefinitionOf(t[3]), definitions.DefinitionOf) * Count(t[2]);
+                    case OpTypeStruct when t.WordCount > 2:
+                        uint count = 0;
+                        foreach (uint member in t.Words[2..]) count += Count(member);
+                        return count;
+                    default:
+                        throw new InvalidOperationException("Cannot determine geometry input Location span.");
+                }
+            }
+        }
     }
 
     public static string RestoreSemantic(string source, uint sentinelLocation)
     {
-        int structIdx = FindSingleStruct(source, "struct SPIRV_Cross_Input");
-        int openBrace = source.IndexOf('{', structIdx);
-        if (openBrace < 0)
-            throw new InvalidOperationException("Missing opening brace for struct SPIRV_Cross_Input.");
-        int closeBrace = source.IndexOf("};", openBrace + 1, StringComparison.Ordinal);
-        if (closeBrace < 0)
-            throw new InvalidOperationException("Missing closing brace for struct SPIRV_Cross_Input.");
+        string mask = HlslGeometrySystemInputs.Mask(source);
+        var structs = Regex.Matches(mask, @"\bstruct\s+SPIRV_Cross_Input\s*\{(?<body>[^{}]*)\}\s*;");
+        if (structs.Count != 1 || !HlslGeometrySystemInputs.AtTopLevel(mask, structs[0].Index) ||
+            Regex.Matches(mask, @"\bstruct\s+SPIRV_Cross_Input\b").Count != 1)
+            throw new InvalidOperationException("Expected one top-level SPIRV_Cross_Input definition.");
 
-        string body = source.Substring(openBrace, closeBrace - openBrace);
-        string sentinelSemantic = $": TEXCOORD{sentinelLocation};";
-        int first = body.IndexOf(sentinelSemantic, StringComparison.Ordinal);
-        if (first < 0)
-            throw new InvalidOperationException($"Emitted struct SPIRV_Cross_Input missing expected {sentinelSemantic} semantic.");
-        if (body.IndexOf(sentinelSemantic, first + sentinelSemantic.Length, StringComparison.Ordinal) >= 0)
-            throw new InvalidOperationException($"Emitted struct SPIRV_Cross_Input has duplicate {sentinelSemantic} semantic.");
-
-        string updatedBody = body.Substring(0, first) + ": SV_Position;" + body.Substring(first + sentinelSemantic.Length);
-        return source.Substring(0, openBrace) + updatedBody + source.Substring(closeBrace);
+        Group body = structs[0].Groups["body"];
+        const RegexOptions options = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+        if (Regex.IsMatch(body.Value, @":\s*SV_Position[0-9]*\b", options))
+            throw new InvalidOperationException("Geometry input already declares SV_Position.");
+        var fields = Regex.Matches(body.Value, $@":\s*(?<semantic>TEXCOORD{sentinelLocation})\s*;", options);
+        if (fields.Count != 1)
+            throw new InvalidOperationException($"Expected one TEXCOORD{sentinelLocation} geometry input.");
+        Group token = fields[0].Groups["semantic"];
+        int offset = body.Index + token.Index;
+        return source.Remove(offset, token.Length).Insert(offset, "SV_Position");
     }
 
-    private static int FindSingleStruct(string source, string marker)
+    // SPIRV-Cross emits unindexed copies for GS input blocks, even though
+    // both the block variable and the main parameter are vertex arrays.
+    public static string RestoreBlockCopies(string source)
     {
-        int found = -1;
-        int searchFrom = 0;
-        while (true)
+        if (!source.Contains("= stage_input.", StringComparison.Ordinal)) return source;
+        string mask = HlslGeometrySystemInputs.Mask(source);
+        var main = Regex.Match(mask, @"\bvoid\s+main\s*\(\s*\w+\s+SPIRV_Cross_Input\s+stage_input\s*\[(?<n>[12346])\][^{};]*\)\s*\{");
+        if (!main.Success || !HlslGeometrySystemInputs.AtTopLevel(mask, main.Index))
+            throw new InvalidOperationException("Expected a geometry vertex array in main.");
+        int count = main.Groups["n"].Value[0] - '0';
+        int start = main.Index + main.Length;
+        var copies = Regex.Matches(GeometryVertexInput.FunctionBody(mask, main),
+            @"(?m)^[ \t]*(?<block>\w+)\.\w+ = (?<input>stage_input)\.\w+;");
+        string newline = source.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+        foreach (Match copy in copies.Reverse())
         {
-            int idx = source.IndexOf(marker, searchFrom, StringComparison.Ordinal);
-            if (idx < 0) break;
-            int end = idx + marker.Length;
-            bool startOk = idx == 0 || source[idx - 1] is '\n' or '\r';
-            bool endOk = end < source.Length && source[end] is ' ' or '\t' or '\r' or '\n' or '{';
-            if (startOk && endOk)
-            {
-                if (found >= 0)
-                    throw new InvalidOperationException($"Emitted HLSL has multiple {marker} declarations.");
-                found = idx;
-            }
-            searchFrom = end;
+            string block = copy.Groups["block"].Value;
+            if (!Regex.IsMatch(mask[..main.Index], $@"(?m)^static\s+\w+\s+{block}\[{count}\];"))
+                throw new InvalidOperationException("Expected a matching geometry input block array.");
+            string line = source.Substring(start + copy.Index, copy.Length);
+            int Offset(string name) => copy.Groups[name].Index + copy.Groups[name].Length - copy.Index;
+            string indexed = string.Join(newline, Enumerable.Range(0, count).Select(i =>
+                line.Insert(Offset("input"), $"[{i}]").Insert(Offset("block"), $"[{i}]")));
+            source = source.Remove(start + copy.Index, copy.Length).Insert(start + copy.Index, indexed);
         }
-        if (found < 0)
-            throw new InvalidOperationException($"Emitted HLSL missing {marker}.");
-        return found;
+        return source;
     }
-
-    private static uint Read(byte[] bytes, int offset)
-        => BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(offset, 4));
 }

@@ -362,25 +362,25 @@ internal sealed class DecompilePipeline
     private string Emit(byte[] spirv, SerializedProgramData symbols, EmissionPlan plan, byte[]? dxbc)
     {
         spirv = HlslStructTypeNaming.Disambiguate(spirv, plan.FlattenedBlocks);
+        byte[] emitSpirv = spirv;
+        // SM 50 already folds this before capturing snapshots. HLSL targets below SM 6
+        // cannot express uint64_t, and glslang rejects the constructor in SM 6 GS too.
+        if (dxbc is not null && plan.Language == EmitLanguage.Hlsl && plan.ShaderModel != 50 &&
+            (plan.ShaderModel < 60 || plan.EntryPoint.Stage == PipelineStage.Geometry))
+            emitSpirv = LegacyDx11UnsignedFloatLowering.ApplyForEmission(spirv);
+
         string? source;
         if (plan.Language == EmitLanguage.Hlsl && plan.EntryPoint.Stage == PipelineStage.Geometry)
         {
-            byte[] emitSpirv = spirv;
-            // The backend spells a redundant uint32 -> uint64 -> float widening
-            // as a uint64_t constructor that glslang rejects. Keep real 64-bit math.
-            if (plan.ShaderModel != 50 && dxbc != null)
-                emitSpirv = LegacyDx11UnsignedFloatLowering.Apply(emitSpirv);
-            uint? positionInputLocation = null;
-            if (plan.ShaderModel == 50)
-            {
-                (emitSpirv, positionInputLocation) = LegacyDx11GeometryPositionInput.Lower(emitSpirv);
-            }
+            (emitSpirv, uint? positionInputLocation) = LegacyDx11GeometryPositionInput.Lower(
+                emitSpirv, plan.EntryPoint.Name);
             (emitSpirv, HlslGeometrySystemInputs.Plan? systemInputs) = HlslGeometrySystemInputs.Lower(
-                emitSpirv, _structurer.MergedUniforms, plan.EntryPoint.Name);
+                emitSpirv, _structurer.MergedUniforms, plan.EntryPoint.Name, positionInputLocation.HasValue);
             source = _driver.Emit(emitSpirv, plan);
             if (source is not null && positionInputLocation is uint sentinelLocation)
             {
                 source = LegacyDx11GeometryPositionInput.RestoreSemantic(source, sentinelLocation);
+                source = LegacyDx11GeometryPositionInput.RestoreBlockCopies(source);
             }
             if (source is not null && systemInputs is not null)
             {
@@ -389,7 +389,7 @@ internal sealed class DecompilePipeline
         }
         else
         {
-            source = _driver.Emit(spirv, plan);
+            source = _driver.Emit(emitSpirv, plan);
         }
         if (source is not null)
         {
