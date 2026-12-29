@@ -64,6 +64,7 @@ public static class LegacyDx11InterfaceLinker
         public string Key => System ? Semantic.ToUpperInvariant()
             : SemanticStem(Semantic).ToUpperInvariant() + SemanticIndex(Semantic).ToString(CultureInfo.InvariantCulture);
         public bool System => Semantic.StartsWith("SV_", StringComparison.OrdinalIgnoreCase);
+        public bool IntegerVarying => !System && BaseType is "int" or "uint" or "min16int" or "min16uint";
         public bool InterpolatedFloat => !System && BaseType == "float" && Mode != "nointerpolation";
         public string Type => BaseType + (Width == 1 ? "" : Width.ToString(CultureInfo.InvariantCulture));
         public string Declaration => (Modifiers.Length == 0 ? "" : Modifiers + " ") + Type + " " + Name + " : " + Semantic + ";";
@@ -352,7 +353,7 @@ public static class LegacyDx11InterfaceLinker
     private static bool CompatibleInterpolation(Field output, Field input)
     {
         // Called only for consumed inputs, after any unanimous flat propagation.
-        if (!input.System && input.BaseType is "int" or "uint" or "min16int" or "min16uint")
+        if (input.IntegerVarying)
             return output.Mode == "nointerpolation" && input.Mode == "nointerpolation";
         // InterpolationMode normalizes an explicit linear qualifier to the default.
         return output.Mode == input.Mode || output.Mode.Length == 0 && input.InterpolatedFloat;
@@ -608,7 +609,11 @@ public static class LegacyDx11InterfaceLinker
                 string name = "vrcrl_pad_" + canonical.Key;
                 if (Regex.IsMatch(model.Mask, @"\b" + Regex.Escape(name) + @"\b"))
                     throw new Unsupported("PADDING_IDENTIFIER_COLLISION");
-                fields.Add(canonical with { Name = name });
+                // An unused PS declaration can be the only source of this slot.
+                // Its interpolation cannot determine generated integer padding.
+                fields.Add(canonical.IntegerVarying
+                    ? canonical with { Name = name, Modifiers = "nointerpolation", Mode = "nointerpolation" }
+                    : canonical with { Name = name });
                 padding++;
                 if (model.Vertex)
                     addAssignments.Append("    stage_output.").Append(name).Append(" = ").Append(Zero(canonical)).Append(';').Append(model.Newline);

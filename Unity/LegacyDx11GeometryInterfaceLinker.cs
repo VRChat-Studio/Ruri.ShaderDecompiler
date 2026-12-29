@@ -140,6 +140,8 @@ public static class LegacyDx11GeometryInterfaceLinker
                     Text: newline + String.Join(newline, plan.Fields.Select(f => "    " + f.Declaration)) + newline));
                 foreach (var edit in structEdits.Concat(model.EntryEdits).OrderByDescending(edit => edit.Start))
                     source = source.Remove(edit.Start, edit.Length).Insert(edit.Start, edit.Text);
+                // Migrated glue must satisfy the same checks on an exact re-link.
+                if (model.EntryEdits.Count != 0) ParseGeometryEntry(Mask(source));
                 revised.Add(model, source);
             }
             // Commit only after every variant family and both edges passed.
@@ -355,7 +357,7 @@ public static class LegacyDx11GeometryInterfaceLinker
     }
 
     private sealed record GeometryEntry(Match Signature, bool HasPrimitive, int AfterSystemCopies,
-        IReadOnlySet<string> CopyTargets);
+        IReadOnlySet<string> ParameterNames, IReadOnlySet<string> CopyTargets);
 
     private static GeometryEntry ParseGeometryEntry(string mask)
     {
@@ -412,7 +414,7 @@ public static class LegacyDx11GeometryInterfaceLinker
                 throw new Unsupported("UNSUPPORTED_GEOMETRY_SYSTEM_INPUT_GLUE");
             cursor += copy.Length;
         }
-        return new GeometryEntry(entry, semantics.Contains(PrimitiveIdSemantic), cursor, targets);
+        return new GeometryEntry(entry, semantics.Contains(PrimitiveIdSemantic), cursor, names, targets);
     }
 
     // Only aliases of the entry stream cross call boundaries. Ordinary parameters
@@ -753,7 +755,8 @@ public static class LegacyDx11GeometryInterfaceLinker
         var declarations = Regex.Matches(model.Mask[..model.Input.Start], @"(?m)^[ \t]*static[ \t]+uint[ \t]+" + name + @"[ \t]*;");
         var assignment = new Regex(@"\G\s*" + name + @"\s*=\s*(?<value>stage_input\s*\.\s*" + name + @")\s*;")
             .Match(model.Mask, entry.AfterSystemCopies);
-        if (entry.CopyTargets.Contains(field.Name) || declarations.Count != 1 || !assignment.Success
+        if (entry.ParameterNames.Contains(field.Name) || entry.CopyTargets.Contains(field.Name)
+            || declarations.Count != 1 || !assignment.Success
             || Regex.Matches(model.Mask, @"\.\s*" + name + @"\b").Count != 1
             || Regex.IsMatch(model.Mask, @"\b" + PrimitiveIdParameter + @"\b"))
             throw new Unsupported("UNSUPPORTED_GEOMETRY_PRIMITIVE_ID_GLUE");
@@ -844,9 +847,13 @@ public static class LegacyDx11GeometryInterfaceLinker
     private static string Hash(string source) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(source))).ToLowerInvariant();
     private static string Mask(string source)
     {
-        // #line can separate entry attributes. Keep other directives visible to the
-        // interface-use checks and preserve all offsets into the original source.
-        return Regex.Replace(source, @"(?m)^[ \t]*#[ \t]*line[ \t]+[0-9]+[^\r\n]*|//[^\r\n]*|/\*[\s\S]*?\*/|""(?:\\.|[^""\\])*""|'(?:\\.|[^'\\])*'",
-            m => new string(m.Value.Select(c => c == '\r' || c == '\n' ? c : ' ').ToArray()));
+        try
+        {
+            return HlslGeometrySystemInputs.Mask(source, lineDirectivesOnly: true);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new Unsupported("UNSUPPORTED_GEOMETRY_SOURCE: " + ex.Message);
+        }
     }
 }

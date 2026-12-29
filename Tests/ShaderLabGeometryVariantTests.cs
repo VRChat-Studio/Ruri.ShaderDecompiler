@@ -352,6 +352,40 @@ public sealed partial class ShaderLabVariantTests
     }
 
     [Theory]
+    [InlineData("\n")]
+    [InlineData("\r\n")]
+    public void LineDirectiveCannotExposeCommentedStreamEmissionOrAttributes(string newline)
+    {
+        const string directive = "#line 32 \"geometry.hlsl\" /*\n";
+        var rejected = EmissionPass((directive + "entry_stream.Append(o);\n*/\nreturn;").ReplaceLineEndings(newline));
+        Assert.StartsWith("UNPROVEN_GEOMETRY_EMISSION", AssertGeometryRollback(rejected));
+
+        var pass = EmissionPass("entry_stream.Append(o);");
+        var gs = pass.ProgGeometry!.SubPrograms.Single();
+        string source = gs.SourceCode!.Replace("[maxvertexcount",
+            "[instance(4)]\n" + directive + "[instance(9)]\n*/\n[maxvertexcount").ReplaceLineEndings(newline);
+        gs.SourceCode = HlslGeometrySystemInputs.Restore(source, new([], 4, new("triangle", 3)));
+        Assert.Equal(source, gs.SourceCode);
+        var linked = LegacyDx11GeometryInterfaceLinker.Link(pass, allowPadding: false);
+        Assert.True(linked.Success, linked.Diagnostic);
+        Assert.Equal(source, gs.SourceCode);
+    }
+
+    [Theory]
+    [InlineData("stage_input")]
+    [InlineData("entry_stream")]
+    [InlineData("_ruri_geometry_primitive_id")]
+    public void LegacyPrimitiveCannotShadowAnEntryParameter(string name)
+    {
+        var pass = EmissionPass("entry_stream.Append(o);");
+        var gs = pass.ProgGeometry!.SubPrograms.Single();
+        gs.SourceCode = $"static uint {name};\n" + gs.SourceCode!
+            .Replace("float4 v : TEXCOORD0;", $"float4 v : TEXCOORD0;\n    uint {name} : SV_PrimitiveID;")
+            .Replace("SPIRV_Cross_Output o;", $"{name} = stage_input.{name};\n    SPIRV_Cross_Output o;");
+        Assert.Equal("UNSUPPORTED_GEOMETRY_PRIMITIVE_ID_GLUE", AssertGeometryRollback(pass));
+    }
+
+    [Theory]
     [InlineData("[instance(32)]", "[instance(0)]")]
     [InlineData("[instance(32)]", "[instance(33)]")]
     [InlineData("[instance(32)]", "[instance(32)][instance(32)]")]
@@ -382,6 +416,7 @@ public sealed partial class ShaderLabVariantTests
         var original = rows.Select(r => r.SourceCode).ToArray();
         var result = LegacyDx11GeometryInterfaceLinker.Link(pass);
         Assert.False(result.Success);
+        Assert.Equal("PARTIAL", result.Status);
         Assert.Equal(original, rows.Select(r => r.SourceCode));
         Assert.Empty(result.SourceProofs);
         Assert.Equal(0, result.CompatibleTriples);

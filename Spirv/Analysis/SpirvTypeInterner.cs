@@ -224,8 +224,7 @@ internal sealed class SpirvTypeInterner
         uint id = _module.AllocateId();
         _module.PrependDecoration(_module.CreateInstruction(SpvOpCode.OpDecorate,
             [SpvOpCode.MakeInstructionWord(SpvOpCode.OpDecorate, 4), id, Decoration.ArrayStride, (uint)stride]));
-        _module.AppendType(_module.CreateInstruction(SpvOpCode.OpTypeArray,
-            [SpvOpCode.MakeInstructionWord(SpvOpCode.OpTypeArray, 4), id, elementTypeId, lengthConstantId]));
+        DeclareArray(id, elementTypeId, lengthConstantId);
 
         _decoratedArrays[key] = id;
         return id;
@@ -249,11 +248,28 @@ internal sealed class SpirvTypeInterner
         uint id = _module.AllocateId();
         _module.PrependDecoration(_module.CreateInstruction(SpvOpCode.OpDecorate,
             [SpvOpCode.MakeInstructionWord(SpvOpCode.OpDecorate, 4), id, Decoration.ArrayStride, stride]));
-        _module.AppendType(_module.CreateInstruction(SpvOpCode.OpTypeArray,
-            [SpvOpCode.MakeInstructionWord(SpvOpCode.OpTypeArray, 4), id, elementTypeId, lengthConstantId]));
+        DeclareArray(id, elementTypeId, lengthConstantId);
 
         _moduleArrays[(elementTypeId, lengthConstantId)] = id;
         return id;
+    }
+
+    private void DeclareArray(uint id, uint elementTypeId, uint lengthConstantId)
+    {
+        // AppendType inserts just after the last type. A newly interned length
+        // constant can still be there, so put it before the array that uses it.
+        var ops = _module.Instructions;
+        int end = _module.FindTypeSectionEndIndex();
+        int length = ops.FindIndex(end, i => i.OpCode == SpvOpCode.OpConstant && i[2] == lengthConstantId);
+        if (length > end)
+        {
+            var constant = ops[length];
+            ops.RemoveAt(length);
+            ops.Insert(end, constant);
+        }
+        if (length >= 0) end++;
+        ops.Insert(end, _module.CreateInstruction(SpvOpCode.OpTypeArray,
+            [SpvOpCode.MakeInstructionWord(SpvOpCode.OpTypeArray, 4), id, elementTypeId, lengthConstantId]));
     }
 
     // ---- pointers ----------------------------------------------------------

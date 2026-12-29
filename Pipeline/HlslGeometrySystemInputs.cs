@@ -434,7 +434,7 @@ internal static class HlslGeometrySystemInputs
 
     // Preserve offsets for edits to the original text, including CRLF and
     // comments between attributes. Ignore apparent declarations in literals.
-    internal static string Mask(string source)
+    internal static string Mask(string source, bool lineDirectivesOnly = false)
     {
         char[] mask = source.ToCharArray();
         for (int i = 0; i < source.Length;)
@@ -473,7 +473,14 @@ internal static class HlslGeometrySystemInputs
             int end = start;
             while (end < mask.Length && mask[end] is not ('\r' or '\n')) end++;
             var line = mask.AsSpan(start, end - start);
-            if (continued || line.TrimStart().StartsWith("#"))
+            // The linker must still see other directives during interface-use
+            // checks. Recognize #line only after masking multiline comments.
+            if (lineDirectivesOnly)
+            {
+                if (Regex.IsMatch(line, @"\A[ \t]*#[ \t]*line[ \t]+[0-9]+[ \t]*\z"))
+                    line.Fill(' ');
+            }
+            else if (continued || line.TrimStart().StartsWith("#"))
             {
                 continued = line.EndsWith("\\");
                 line.Fill(' ');

@@ -32,12 +32,16 @@ internal static class DeadAccessPruneStage
         // Both snapshots are taken here, after every insertion the lowering stage
         // made, and the counter is maintained through each retirement below.
         LiveUseCounter live = LiveUseCounter.Build(context.Module);
-        ResultIdTable definitions = ResultIdTable.Build(context.Module);
+        // The worklist re-resolves block-local candidates by ID. Require one
+        // unambiguous definition per ID before retiring any instructions.
+        ResultIdTable definitions = ResultIdTable.Build(context.Module, validateIds: true);
+        var retired = new HashSet<uint>();
 
         foreach (KeyValuePair<uint, SpirvInstruction> entry in context.ProcessedBitcasts)
         {
             if (entry.Value.OpCode == SpvOpCode.OpBitcast && !live.HasLiveConsumer(entry.Key))
             {
+                retired.Add(entry.Key);
                 live.Retire(entry.Value);
             }
         }
@@ -47,6 +51,7 @@ internal static class DeadAccessPruneStage
             SpirvInstruction instruction = load.Instruction;
             if (instruction.OpCode == SpvOpCode.OpLoad && instruction.WordCount >= 4 && !live.HasLiveConsumer(load.ResultId))
             {
+                retired.Add(load.ResultId);
                 live.Retire(instruction);
             }
         }
@@ -62,11 +67,37 @@ internal static class DeadAccessPruneStage
             if (chain is not null
                 && (chain.OpCode == SpvOpCode.OpAccessChain || chain.OpCode == SpvOpCode.OpInBoundsAccessChain))
             {
+                retired.Add(accessChainId);
                 live.Retire(chain);
             }
         }
 
+        if (retired.Count != 0) RemoveRetiredMetadata(context.Module, retired);
         PruneAddressArithmetic(context, definitions, live);
+    }
+
+    // These definitions have no surviving value uses. A superseded flat chain
+    // cannot stay just to carry metadata against the old buffer layout.
+    private static void RemoveRetiredMetadata(SpirvModule module, HashSet<uint> retired)
+    {
+        module.Instructions.RemoveAll(op =>
+        {
+            if (op.OpCode is SpvOpCode.OpName or SpvOpCode.OpDecorate)
+                return retired.Contains(op[1]);
+            if (op.OpCode != SpvOpCode.OpGroupDecorate) return false;
+
+            var words = op.Words;
+            int end = 2;
+            for (int i = 2; i < words.Length; i++)
+                if (!retired.Contains(words[i])) words[end++] = words[i];
+            if (end == 2) return true;
+            if (end != words.Length)
+            {
+                words[0] = SpvOpCode.MakeInstructionWord(op.OpCode, (ushort)end);
+                op.SetWords(words[..end]);
+            }
+            return false;
+        });
     }
 
     private static bool IsAddressArithmetic(SpirvInstruction op) => op.OpCode switch

@@ -169,14 +169,12 @@ internal static class SlotExpressionDecomposer
         }
 
         // Byte addressing: `(i * 16 + base) >> 2` is a float index and `>> 2` of that
-        // is the register. Shifting right by k is exact on the affine form only when
-        // the stride is a multiple of 2^k — then the dynamic term never carries into
-        // the bits being dropped.
+        // is the register. Divisibility protects the low bits. The upper bound
+        // also has to exclude wraparound (and sign extension for arithmetic shifts).
         if ((opCode == SpvOpCode.OpShiftRightLogical || opCode == SpvOpCode.OpShiftRightArithmetic) && definition.WordCount >= 5
-            && constants.TryGetValue(definition[4], out uint shift) && shift <= 30
+            && IsInt32(definitions, definition[1]) && constants.TryGetValue(definition[4], out uint shift) && shift <= 30
             && TryDecompose(definitions, constants, definition[3], out Term shiftedIndex, out int shiftedStride, out int shiftedOffset)
-            && shiftedOffset >= 0
-            && (shiftedIndex.Id == 0 || (shiftedStride > 0 && shiftedStride % (1 << (int)shift) == 0)))
+            && CanShiftRight(shiftedIndex, shiftedStride, shiftedOffset, shift, opCode))
         {
             term = shiftedIndex;
             dynamicStride = shiftedIndex.Id == 0 ? 0 : shiftedStride >> (int)shift;
@@ -263,6 +261,16 @@ internal static class SlotExpressionDecomposer
     internal static bool IsInt32(ResultIdTable definitions, uint typeId)
         => definitions.TryGetDefinition(typeId, out var type) && type.OpCode == SpvOpCode.OpTypeInt
             && type.WordCount == 4 && type[2] == 32 && type[3] <= 1;
+
+    private static bool CanShiftRight(Term term, int stride, int offset, uint shift, ushort opCode)
+    {
+        if (offset < 0) return false;
+        if (term.Id == 0 || shift == 0) return true;
+        if (stride <= 0 || stride % (1 << (int)shift) != 0 || term.Maximum is not uint maximum)
+            return false;
+        long limit = opCode == SpvOpCode.OpShiftRightArithmetic ? int.MaxValue : uint.MaxValue;
+        return (long)maximum * stride + offset <= limit;
+    }
 
     private static bool Disjoint(Term term, int stride, int offset, uint literal)
     {

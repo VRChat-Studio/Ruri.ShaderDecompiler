@@ -249,8 +249,58 @@ public sealed class LegacyDx11InterfaceLinkerTests
         var flat = LegacyDx11InterfaceLinker.Link(Pass(Vertex(type, "nointerpolation"), Pixel(type, "nointerpolation")));
         Assert.True(flat.Success, flat.Diagnostic);
         Assert.Empty(flat.PropagatedFlatOutputs);
-        var unused = LegacyDx11InterfaceLinker.Link(Pass(Vertex(type), Pixel(type, swizzle: null)));
-        Assert.True(unused.Success, unused.Diagnostic);
+    }
+
+    [Theory]
+    [InlineData("uint", "")]
+    [InlineData("int", "linear")]
+    [InlineData("min16uint", "centroid")]
+    [InlineData("min16int", "sample")]
+    public void UnusedIntegerInputCannotGiveSyntheticFieldsNonFlatInterpolation(string type, string mode)
+    {
+        string unused = Pixel(type, mode, null);
+        var pass = Pass(Vertex(type), unused, EmptyPixel);
+        var result = LegacyDx11InterfaceLinker.Link(pass);
+        Assert.True(result.Success, result.Diagnostic);
+        Assert.Equal("TEXCOORD24", Assert.Single(result.PrunedOutputs).Semantic);
+        Assert.Empty(result.PropagatedFlatOutputs);
+        Assert.Equal(2, result.AddedPaddingFields);
+        Assert.Equal(unused, pass.ProgFragment!.SubPrograms[0].SourceCode);
+        string vertex = pass.ProgVertex!.SubPrograms.Single().SourceCode!;
+        Assert.DoesNotContain("stage_output.TEXCOORD_5 =", vertex);
+        foreach (string? source in new[] { vertex, pass.ProgFragment.SubPrograms[1].SourceCode })
+            Assert.Contains($"    nointerpolation {type} vrcrl_pad_TEXCOORD24 : TEXCOORD24;", source);
+    }
+
+    [Theory]
+    [InlineData("half")]
+    [InlineData("min16float")]
+    [InlineData("min10float")]
+    public void ReducedPrecisionVaryingsRequireMatchingModesAndKeepTheirType(string type)
+    {
+        AssertRollback(Pass(Vertex(type + "4"), Pixel(type + "3", "centroid")), Conflict);
+        var pass = Pass(Vertex(type + "4", "centroid"), Pixel(type + "3", "centroid"));
+        var result = LegacyDx11InterfaceLinker.Link(pass);
+        Assert.True(result.Success, result.Diagnostic);
+        Assert.Contains($"centroid {type}4 TEXCOORD_5 : TEXCOORD24;", pass.ProgFragment!.SubPrograms[0].SourceCode);
+    }
+
+    [Fact]
+    public void UnpairedIntegerProducerDoesNotEnterPaddingOrFlatProofs()
+    {
+        string original = Vertex("uint");
+        var pass = Pass(Vertex(), Pixel("float3"), Pixel("float3"));
+        pass.ProgFragment!.SubPrograms[1].KeywordIndices = [1, 2];
+        pass.ProgVertex!.SubPrograms.Add(new() { Success = true, BlobIndex = 6, KeywordIndices = [1], SourceCode = original });
+        pass.ProgVertex.SubPrograms.Add(new() { Success = true, BlobIndex = 7, KeywordIndices = [1, 2], SourceCode = Vertex() });
+        AssertRollback(pass, "UNPAIRED_VARIANT: no exact shared-keyword projection partner");
+        var result = LegacyDx11InterfaceLinker.Link(pass, null, ["UNUSED", "A", "B"], () => true);
+        Assert.True(result.Success, result.Diagnostic);
+        Assert.True(result.RequiresPairedCompilation);
+        Assert.Equal(1, result.PreservedUnpairedPrograms);
+        Assert.Equal(original, pass.ProgVertex.SubPrograms[1].SourceCode);
+        Assert.Empty(result.PropagatedFlatOutputs);
+        Assert.Empty(result.PrunedOutputs);
     }
 
     [Fact]

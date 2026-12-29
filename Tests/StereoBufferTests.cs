@@ -8,7 +8,7 @@ using static Ruri.ShaderTools.Spirv.SpvOpCode;
 
 namespace Ruri.ShaderTools.Tests;
 
-public sealed class StereoBufferTests
+public sealed partial class StereoBufferTests
 {
     // FXC /T vs_5_0 /Qstrip_reflect /Qstrip_debug. Keep the actual dynamicIndexed
     // declaration and bfi instruction even on machines without the Windows SDK.
@@ -650,7 +650,7 @@ public sealed class StereoBufferTests
         symbols.ConstantBufferParameters[0].MatrixParameters =
             [new("Transforms", ShaderParamType.Float, 384, 2, 4, 4)];
         var result = Emit(FlatVertex(slot: 24, indexed: true, stride: 4, secondSlot: 64), symbols, model);
-        Assert.Contains("Unmapped_at_1056[2u] : packoffset(c66)", result.SourceCode);
+        Assert.Matches(@"Unmapped_at_1056\[2u?\] : packoffset\(c66\)", result.SourceCode);
         var module = SpirvModule.Parse(result.FinalSpirv!);
         var reads = module.Instructions.Where(i => i.OpCode == OpAccessChain).ToArray();
         Assert.Contains(reads, i => i[5] == 22 && i.WordCount == 8);
@@ -676,7 +676,7 @@ public sealed class StereoBufferTests
     {
         var symbols = Vectors("Values", 32, new VectorParameter("Colors", ShaderParamType.Float, 0, 2, 4));
         var result = Emit(FlatVertex(slot: offset, indexed: true, stride: stride), symbols);
-        Assert.Contains("Unmapped[4094u] : packoffset(c2)", result.SourceCode);
+        Assert.Matches(@"Unmapped\[4094u?\] : packoffset\(c2\)", result.SourceCode);
     }
 
     [Theory]
@@ -703,7 +703,7 @@ public sealed class StereoBufferTests
         int length = affine ? 4 : 2;
         var symbols = Vectors("Views", length * 16, new VectorParameter("Colors", ShaderParamType.Float, 0, length, 4));
         var result = Emit(bytes, symbols);
-        if (opaque) Assert.Contains("Unmapped[4094u] : packoffset(c2)", result.SourceCode);
+        if (opaque) Assert.Matches(@"Unmapped\[4094u?\] : packoffset\(c2\)", result.SourceCode);
         else Assert.DoesNotContain("Unmapped", result.SourceCode);
         var rewritten = SpirvModule.Parse(result.FinalSpirv!);
         var read = Assert.Single(rewritten.Instructions, i => i.OpCode == OpAccessChain);
@@ -778,7 +778,7 @@ public sealed class StereoBufferTests
         var symbols = Vectors("LightVolumeUniforms", 3072, new VectorParameter("Values", ShaderParamType.Float, 0, 192, 4));
         var result = Emit(module.ToBytes(), symbols);
         if (shrinks) Assert.Contains("using serialized size 3072 bytes", result.StructuringLog);
-        else Assert.Contains("Unmapped[3904u] : packoffset(c192)", result.SourceCode);
+        else Assert.Matches(@"Unmapped\[3904u?\] : packoffset\(c192\)", result.SourceCode);
     }
 
     [Fact]
@@ -958,7 +958,7 @@ public sealed class StereoBufferTests
         Assert.Contains("cbuffer Instances : register(b0)", result.SourceCode);
         Assert.Matches(@"type_Props Props\[2u?\] : packoffset\(c0\)", result.SourceCode);
         Assert.Contains(".Tint", result.SourceCode);
-        Assert.Contains("Unmapped[4094u] : packoffset(c2)", result.SourceCode);
+        Assert.Matches(@"Unmapped\[4094u?\] : packoffset\(c2\)", result.SourceCode);
     }
 
     private static SerializedProgramData Vectors(string name, int size, params VectorParameter[] vectors) => new()

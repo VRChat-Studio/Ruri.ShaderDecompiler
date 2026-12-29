@@ -95,6 +95,36 @@ public sealed class HlslInterfaceIdentifierTests
     }
 
     [Fact]
+    public void StructMemberBuiltinAndItsBlockNameSurviveVaryingRename()
+    {
+        var module = SpirvModule.Parse(Interface(false));
+        SpirvInstruction Op(ushort code, params uint[] args) =>
+            module.CreateInstruction(code, [MakeInstructionWord(code, (ushort)(args.Length + 1)), .. args]);
+        module.AppendType(Op(OpTypeFloat, 16, 32));
+        module.AppendType(Op(OpTypeVector, 17, 16, 4));
+        module.AppendType(Op(OpTypeStruct, 18, 17));
+        module.AppendType(Op(OpTypePointer, 19, StorageClass.Output, 18));
+        module.Instructions.Insert(module.Instructions.FindIndex(i => i.OpCode == OpFunction),
+            Op(OpVariable, 19, 20, StorageClass.Output));
+        module.PrependDecorations([
+            Op(OpDecorate, 18, Decoration.Block),
+            Op(OpMemberDecorate, 18, 0, Decoration.BuiltIn, 0), // Position
+        ]);
+        var entry = module.Instructions.Single(i => i.OpCode == OpEntryPoint);
+        entry.SetWords([MakeInstructionWord(OpEntryPoint, (ushort)(entry.WordCount + 1)), .. entry.Words[1..], 20]);
+        byte[] input = DebugNameInjector.Inject(module.ToBytes(), [new(20, "SV_Block")], [new(18, 0, "SV_Position")]);
+        byte[] result = LegacyDx11UnityIdentifierNaming.ApplyForEmission(input);
+        var ops = SpirvModule.Parse(result).Instructions;
+        string Name(uint id) => SpirvLiteral.ReadString(ops.Single(i => i.OpCode == OpName && i[1] == id).Words, 2);
+        Assert.Equal("SV_InstanceID", Name(9));
+        Assert.Equal("vrcr_io_10_SV_InstanceID", Name(10));
+        Assert.Equal("SV_Block", Name(20));
+        Assert.Equal("SV_Position", SpirvLiteral.ReadString(ops.Single(i => i.OpCode == OpMemberName).Words, 3));
+        Assert.Contains(ops, i => i.OpCode == OpMemberDecorate && i[1] == 18 && i[3] == Decoration.BuiltIn && i[4] == 0);
+        SpirvValidation.ValidateIfAvailable(result, "spv1.0");
+    }
+
+    [Fact]
     public void UniformNamesArePreservedAndGeneratedCollisionsFailClosed()
     {
         var module = SpirvModule.Parse(Interface(false));
