@@ -512,9 +512,28 @@ internal static class HlslGeometrySystemInputs
                 throw new InvalidOperationException("Geometry system parameter name collision.");
         }
 
-        // Walk the entire attribute list backwards, independent of order and line breaks.
-        int start = entry.Index;
-        bool hasMax = false, hasInstance = false;
+        var (start, _, instances) = ReadAttributes(mask, entry.Index, plan.Invocations ?? 1);
+        GeometryVertexInput.ValidateParameters(mask, entry, plan.Topology, plan.Stripped);
+        string restored = GeometryVertexInput.Restore(source, mask, dxbc, plan.Inputs.Any(i => i.Primitive), plan.Stripped);
+        int shift = restored.Length - source.Length; // The definition always precedes main.
+
+        string newline = source.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+        int body = entry.Index + entry.Length;
+        string assignments = string.Concat(plan.Inputs.Select(i => $"{newline}    {i.SentinelName} = {i.Value};"));
+        string arguments = string.Concat(plan.Inputs.Select(i => $", {i.ParameterType} {i.ParameterName} : {i.Semantic}"));
+        string updated = restored.Insert(body + shift, assignments).Insert(parameters.Index + parameters.Length + shift, arguments);
+        return !instances.HasValue && plan.Invocations is uint count
+            && (count > 1 || plan.Inputs.Any(i => !i.Primitive))
+            ? updated.Insert(start + shift, $"[instance({count})]{newline}")
+            : updated;
+    }
+
+    // Walk the entire attribute list backwards, independent of order and line breaks.
+    // Only the emitter has a SPIR-V invocation count to compare against.
+    internal static (int Start, uint MaxVertices, uint? Instances) ReadAttributes(
+        string mask, int start, uint? expectedInvocations = null)
+    {
+        uint? max = null, instances = null;
         while (true)
         {
             var prefix = mask.AsSpan(0, start).TrimEnd();
@@ -528,30 +547,19 @@ internal static class HlslGeometrySystemInputs
                 throw new InvalidOperationException("Malformed geometry attribute.");
             if (attribute.Groups[1].Value.Equals("instance", StringComparison.OrdinalIgnoreCase))
             {
-                if (hasInstance || count > 32 || count != (plan.Invocations ?? 1))
+                if (instances.HasValue || count > 32)
+                    throw new InvalidOperationException($"Duplicate or out-of-range [instance({count})].");
+                if (expectedInvocations.HasValue && count != expectedInvocations)
                     throw new InvalidOperationException($"Duplicate or conflicting [instance({count})] for SPIR-V Invocations.");
-                hasInstance = true;
+                instances = count;
             }
             else
             {
-                if (hasMax) throw new InvalidOperationException("Duplicate geometry maxvertexcount.");
-                hasMax = true;
+                if (max.HasValue) throw new InvalidOperationException("Duplicate geometry maxvertexcount.");
+                max = count;
             }
         }
-        if (!hasMax) throw new InvalidOperationException("Missing geometry maxvertexcount.");
-        GeometryVertexInput.ValidateParameters(mask, entry, plan.Topology, plan.Stripped);
-        string restored = GeometryVertexInput.Restore(source, mask, dxbc, plan.Inputs.Any(i => i.Primitive), plan.Stripped);
-        int shift = restored.Length - source.Length; // The definition always precedes main.
-
-        string newline = source.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
-        int body = entry.Index + entry.Length;
-        string assignments = string.Concat(plan.Inputs.Select(i => $"{newline}    {i.SentinelName} = {i.Value};"));
-        string arguments = string.Concat(plan.Inputs.Select(i => $", {i.ParameterType} {i.ParameterName} : {i.Semantic}"));
-        string updated = restored.Insert(body + shift, assignments).Insert(parameters.Index + parameters.Length + shift, arguments);
-        return !hasInstance && plan.Invocations is uint instances
-            && (instances > 1 || plan.Inputs.Any(i => !i.Primitive))
-            ? updated.Insert(start + shift, $"[instance({instances})]{newline}")
-            : updated;
+        return (start, max ?? throw new InvalidOperationException("Missing geometry maxvertexcount."), instances);
     }
 
     internal static bool AtTopLevel(string mask, int index)

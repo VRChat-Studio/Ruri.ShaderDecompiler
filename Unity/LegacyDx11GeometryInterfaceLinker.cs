@@ -5,6 +5,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using Ruri.ShaderTools.Pipeline;
 using Ruri.ShaderTools.Unity.ShaderLab;
 
 namespace Ruri.ShaderTools;
@@ -339,24 +340,79 @@ public static class LegacyDx11GeometryInterfaceLinker
         foreach (Field field in model.Output.Fields.Where(f => f.System)) ValidateSystem(field, stage, false);
         if (stage == "Geometry")
         {
-            const string entry = @"\[\s*maxvertexcount\s*\(\s*(?<max>\d+)\s*\)\s*\]\s*void\s+main\s*\(\s*"
-                + @"triangle\s+SPIRV_Cross_Input\s+stage_input\s*\[\s*3\s*\]\s*,\s*inout\s+(?<kind>" + StreamPattern + @")"
-                + @"\s*<\s*SPIRV_Cross_Output\s*>\s+(?<stream>[A-Za-z_]\w*)"
-                + @"(?<primitive>\s*,\s*uint\s+" + PrimitiveIdParameter + @"\s*:\s*" + PrimitiveIdSemantic + @")?\s*\)\s*\{";
-            var matches = Regex.Matches(model.Mask, entry);
-            if (matches.Count != 1 || !Int32.TryParse(matches[0].Groups["max"].Value, out int max) || max < 1 || max > 1024)
-                throw new Unsupported("UNSUPPORTED_GEOMETRY_ENTRY: expected one triangle[3] input, output stream and maxvertexcount");
+            var entry = ParseGeometryEntry(model.Mask);
             if (!model.Output.Fields.Any(f => f.Semantic.Equals("SV_Position", StringComparison.OrdinalIgnoreCase) && f.Type == "float4"))
                 throw new Unsupported("MISSING_GEOMETRY_SV_POSITION");
-            if (Regex.IsMatch(model.Mask, @"\b" + StreamPattern + @"\s*<\s*(?!SPIRV_Cross_Output\s*>)[A-Za-z_]\w*|\[\s*instance\s*\("))
+            if (Regex.IsMatch(model.Mask, @"\b" + StreamPattern + @"\s*<\s*(?!SPIRV_Cross_Output\s*>)[A-Za-z_]\w*"))
                 throw new Unsupported("UNSUPPORTED_GEOMETRY_STREAM_TOPOLOGY");
-            PlanPrimitiveIdInput(model, matches[0], allowPadding);
-            new GeometryEmission(model.Mask, matches[0]).RequireReachableAppend();
+            PlanPrimitiveIdInput(model, entry, allowPadding);
+            new GeometryEmission(model.Mask, entry.Signature).RequireReachableAppend();
         }
         else if (Regex.Matches(model.Mask, @"\bSPIRV_Cross_Output\s+main\(\s*SPIRV_Cross_Input\s+stage_input\s*\)\s*\{").Count != 1)
             throw new Unsupported("UNSUPPORTED_ENTRY_SHAPE: " + stage);
         foreach (Field field in Fields(model, model.Input).Where(f => f.System)) ValidateSystem(field, stage, true);
         return model;
+    }
+
+    private sealed record GeometryEntry(Match Signature, bool HasPrimitive, int AfterSystemCopies,
+        IReadOnlySet<string> CopyTargets);
+
+    private static GeometryEntry ParseGeometryEntry(string mask)
+    {
+        const string signature = @"\bvoid\s+main\s*\(\s*triangle\s+SPIRV_Cross_Input\s+stage_input\s*\[\s*3\s*\]"
+            + @"\s*,\s*inout\s+(?<kind>" + StreamPattern + @")\s*<\s*SPIRV_Cross_Output\s*>\s+(?<stream>[A-Za-z_]\w*)"
+            + @"(?<extra>[^(){};]*)\)\s*\{";
+        var entry = Regex.Match(mask, signature);
+        if (!entry.Success || Regex.Matches(mask, @"\bvoid\s+main\s*\(").Count != 1
+            || !HlslGeometrySystemInputs.AtTopLevel(mask, entry.Index))
+            throw new Unsupported("UNSUPPORTED_GEOMETRY_ENTRY: expected one triangle[3] input and output stream");
+        try
+        {
+            var (_, max, instances) = HlslGeometrySystemInputs.ReadAttributes(mask, entry.Index);
+            // A detached attribute elsewhere must not masquerade as an entry attribute.
+            if (max > 1024 || Regex.Matches(mask, @"\[\s*(?:instance|maxvertexcount)\s*\(",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant).Count != (instances.HasValue ? 2 : 1))
+                throw new Unsupported("UNSUPPORTED_GEOMETRY_ENTRY: invalid geometry attributes");
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new Unsupported("UNSUPPORTED_GEOMETRY_ENTRY: " + ex.Message);
+        }
+
+        // These inputs are per primitive/invocation. They never participate
+        // in the VS -> GS array layout or the padding plan.
+        int cursor = entry.Index + entry.Length;
+        var semantics = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var names = new HashSet<string>(StringComparer.Ordinal) { "stage_input", entry.Groups["stream"].Value };
+        var targets = new HashSet<string>(StringComparer.Ordinal);
+        var extra = entry.Groups["extra"].Value.Split(',');
+        if (!string.IsNullOrWhiteSpace(extra[0]) || names.Count != 2)
+            throw new Unsupported("UNSUPPORTED_GEOMETRY_ENTRY: malformed stream parameter");
+        foreach (string segment in extra.Skip(1))
+        {
+            var parameter = Regex.Match(segment,
+                @"\A\s*(?<type>u?int)\s+(?<name>[A-Za-z_]\w*)\s*:\s*(?<sem>(?i:SV_PrimitiveID|SV_GSInstanceID))\s*\z");
+            string name = parameter.Groups["name"].Value, semantic = parameter.Groups["sem"].Value;
+            string type = parameter.Groups["type"].Value;
+            bool primitive = semantic.Equals(PrimitiveIdSemantic, StringComparison.OrdinalIgnoreCase);
+            if (!parameter.Success || !semantics.Add(semantic) || !names.Add(name) || primitive && type != "uint")
+                throw new Unsupported("UNSUPPORTED_GEOMETRY_ENTRY: invalid or duplicate system input");
+
+            // Restore emits a unique static scalar and a leading copy for
+            // each parameter. A signed primitive uses asint to keep its bits.
+            string value = primitive ? $@"(?:{name}|(?<cast>asint)\s*\(\s*{name}\s*\))" : name;
+            var copy = new Regex($@"\G\s*(?<target>[A-Za-z_]\w*)\s*=\s*{value}\s*;").Match(mask, cursor);
+            string target = copy.Groups["target"].Value;
+            if (copy.Groups["cast"].Success) type = "int";
+            var declarations = Regex.Matches(mask, $@"\bstatic\s+{type}\s+{target}\s*(?:=\s*0u?\s*)?;");
+            if (!copy.Success || names.Contains(target) || !targets.Add(target)
+                || declarations.Count != 1 || declarations[0].Index >= entry.Index
+                || !HlslGeometrySystemInputs.AtTopLevel(mask, declarations[0].Index)
+                || Regex.Matches(mask, $@"\b{name}\b").Count != 2)
+                throw new Unsupported("UNSUPPORTED_GEOMETRY_SYSTEM_INPUT_GLUE");
+            cursor += copy.Length;
+        }
+        return new GeometryEntry(entry, semantics.Contains(PrimitiveIdSemantic), cursor, targets);
     }
 
     // Only aliases of the entry stream cross call boundaries. Ordinary parameters
@@ -684,11 +740,11 @@ public static class LegacyDx11GeometryInterfaceLinker
         }
     }
 
-    private static void PlanPrimitiveIdInput(Model model, Match entry, bool allowPadding)
+    private static void PlanPrimitiveIdInput(Model model, GeometryEntry entry, bool allowPadding)
     {
         Field? field = model.Input.Fields.SingleOrDefault(f => f.Semantic.Equals(PrimitiveIdSemantic, StringComparison.OrdinalIgnoreCase));
         if (field is null) return;
-        if (entry.Groups["primitive"].Success || field.Type != "uint" || field.Mode.Length != 0)
+        if (entry.HasPrimitive || field.Type != "uint" || field.Mode.Length != 0)
             throw new Unsupported("UNSUPPORTED_GEOMETRY_PRIMITIVE_ID_INPUT");
         if (!allowPadding)
             throw new Unsupported("PRIMITIVE_ID_REQUIRES_STANDALONE_INPUT");
@@ -696,8 +752,9 @@ public static class LegacyDx11GeometryInterfaceLinker
         string name = Regex.Escape(field.Name);
         var declarations = Regex.Matches(model.Mask[..model.Input.Start], @"(?m)^[ \t]*static[ \t]+uint[ \t]+" + name + @"[ \t]*;");
         var assignment = new Regex(@"\G\s*" + name + @"\s*=\s*(?<value>stage_input\s*\.\s*" + name + @")\s*;")
-            .Match(model.Mask, entry.Index + entry.Length);
-        if (declarations.Count != 1 || !assignment.Success || Regex.Matches(model.Mask, @"\.\s*" + name + @"\b").Count != 1
+            .Match(model.Mask, entry.AfterSystemCopies);
+        if (entry.CopyTargets.Contains(field.Name) || declarations.Count != 1 || !assignment.Success
+            || Regex.Matches(model.Mask, @"\.\s*" + name + @"\b").Count != 1
             || Regex.IsMatch(model.Mask, @"\b" + PrimitiveIdParameter + @"\b"))
             throw new Unsupported("UNSUPPORTED_GEOMETRY_PRIMITIVE_ID_GLUE");
         string beforeDeclaration = model.Mask[..declarations[0].Index];
@@ -706,9 +763,9 @@ public static class LegacyDx11GeometryInterfaceLinker
 
         // DX11 delivers this per-primitive value separately from the VS vertex array.
         SetPlan(model, model.Input, model.Input.Fields.Where(f => f != field).ToList());
-        Group stream = entry.Groups["stream"];
+        Group extra = entry.Signature.Groups["extra"];
         Group value = assignment.Groups["value"];
-        model.EntryEdits.Add((stream.Index + stream.Length, 0, ", uint " + PrimitiveIdParameter + " : " + PrimitiveIdSemantic));
+        model.EntryEdits.Add((extra.Index + extra.Length, 0, ", uint " + PrimitiveIdParameter + " : " + PrimitiveIdSemantic));
         model.EntryEdits.Add((value.Index, value.Length, PrimitiveIdParameter));
     }
 
@@ -787,7 +844,9 @@ public static class LegacyDx11GeometryInterfaceLinker
     private static string Hash(string source) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(source))).ToLowerInvariant();
     private static string Mask(string source)
     {
-        // Preserve offsets/newlines while excluding comments and quoted literals.
-        return Regex.Replace(source, @"//[^\r\n]*|/\*[\s\S]*?\*/|""(?:\\.|[^""\\])*""|'(?:\\.|[^'\\])*'", m => new string(m.Value.Select(c => c == '\r' || c == '\n' ? c : ' ').ToArray()));
+        // #line can separate entry attributes. Keep other directives visible to the
+        // interface-use checks and preserve all offsets into the original source.
+        return Regex.Replace(source, @"(?m)^[ \t]*#[ \t]*line[ \t]+[0-9]+[^\r\n]*|//[^\r\n]*|/\*[\s\S]*?\*/|""(?:\\.|[^""\\])*""|'(?:\\.|[^'\\])*'",
+            m => new string(m.Value.Select(c => c == '\r' || c == '\n' ? c : ' ').ToArray()));
     }
 }

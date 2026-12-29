@@ -170,7 +170,7 @@ public sealed partial class ShaderLabVariantTests
     [Theory]
     [InlineData("float4", false, true)]
     [InlineData("uint", false, false)]
-    [InlineData("float4", true, false)]
+    [InlineData("float4", true, true)]
     public void RecoveredVertexFieldStillRequiresProducerAndSupportedTopology(string type, bool instanced, bool accepted)
     {
         var pass = EmissionPass("entry_stream.Append(o);");
@@ -188,6 +188,207 @@ public sealed partial class ShaderLabVariantTests
         var result = LegacyDx11GeometryInterfaceLinker.Link(pass, allowPadding: false);
         Assert.Equal(accepted, result.Success);
         Assert.Equal(source, gs.SourceCode);
+    }
+
+    private static UnityShaderMetadata StereoGeometry()
+    {
+        var shader = GeometryFixture(["STEREO_INSTANCING_ON"], [0, 1], g: 1);
+        var pass = Pass(shader);
+        pass.ProgVertex!.SubPrograms[1].SourceCode = """
+            struct SPIRV_Cross_Input
+            {
+                float4 p : POSITION0;
+                uint gl_InstanceIndex : SV_InstanceID;
+            };
+            struct SPIRV_Cross_Output
+            {
+                float4 v : TEXCOORD0;
+                uint vrcr_io_70_SV_InstanceID : TEXCOORD4;
+                uint vrcr_io_71_SV_RenderTargetArrayIndex : TEXCOORD5;
+                uint gl_Layer : SV_RenderTargetArrayIndex;
+            };
+            SPIRV_Cross_Output main(SPIRV_Cross_Input stage_input)
+            {
+                SPIRV_Cross_Output o;
+                o.v = stage_input.p;
+                o.vrcr_io_70_SV_InstanceID = stage_input.gl_InstanceIndex;
+                o.vrcr_io_71_SV_RenderTargetArrayIndex = stage_input.gl_InstanceIndex & 1u;
+                o.gl_Layer = o.vrcr_io_71_SV_RenderTargetArrayIndex;
+                return o;
+            }
+            """;
+        pass.ProgGeometry!.SubPrograms[1].SourceCode = """
+            static uint vrcr_io_43_SV_InstanceID[3];
+            static uint vrcr_io_44_SV_RenderTargetArrayIndex[3];
+            struct SPIRV_Cross_Input
+            {
+                uint vrcr_io_43_SV_InstanceID : TEXCOORD4;
+                uint vrcr_io_44_SV_RenderTargetArrayIndex : TEXCOORD5;
+            };
+            struct SPIRV_Cross_Output
+            {
+                float2 data : TEXCOORD4;
+                float4 gl_Position : SV_Position;
+                uint gl_Layer : SV_RenderTargetArrayIndex;
+            };
+            static uint vrcr_gs_primitive_174 = 0u;
+            static uint vrcr_gs_invocation_178 = 0u;
+            void geom_main(triangle SPIRV_Cross_Input stage_input[3], inout TriangleStream<SPIRV_Cross_Output> geometry_stream)
+            {
+                SPIRV_Cross_Output o;
+                o.data = float2(vrcr_gs_invocation_178, vrcr_gs_primitive_174);
+                o.gl_Position = float4(o.data, 0.0, 1.0);
+                o.gl_Layer = vrcr_io_44_SV_RenderTargetArrayIndex[0];
+                if (vrcr_io_43_SV_InstanceID[0]) geometry_stream.Append(o);
+            }
+            [instance(32)]
+            [maxvertexcount(144)]
+            void main(triangle SPIRV_Cross_Input stage_input[3], inout TriangleStream<SPIRV_Cross_Output> geometry_stream, uint _ruri_geometry_primitive_id : SV_PrimitiveID, uint vrcr_gs_invocation_178_param : SV_GSInstanceID)
+            {
+                vrcr_gs_primitive_174 = _ruri_geometry_primitive_id;
+                vrcr_gs_invocation_178 = vrcr_gs_invocation_178_param;
+                for (int i = 0; i < 3; i++)
+                {
+                    vrcr_io_43_SV_InstanceID[i] = stage_input[i].vrcr_io_43_SV_InstanceID;
+                }
+                for (int i = 0; i < 3; i++)
+                {
+                    vrcr_io_44_SV_RenderTargetArrayIndex[i] = stage_input[i].vrcr_io_44_SV_RenderTargetArrayIndex;
+                }
+                geom_main(stage_input, geometry_stream);
+            }
+            """;
+        pass.ProgFragment!.SubPrograms[1].SourceCode = FragmentBody
+            .Replace("float4 data", "float2 data")
+            .Replace("stage_input.data + VALUE", "float4(stage_input.data, 0.0, 1.0)");
+        return shader;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void InstancedGeometryPreservesBothScalarInputsAndVertexLoops(bool reverse)
+    {
+        var shader = StereoGeometry();
+        var pass = Pass(shader);
+        var gs = pass.ProgGeometry!.SubPrograms[1];
+        if (reverse) gs.SourceCode = gs.SourceCode!.ReplaceLineEndings("\n")
+            .Replace("[instance(32)]\n[maxvertexcount(144)]", "[maxvertexcount(144)] /* comment */ [instance(32)]")
+            .ReplaceLineEndings("\r\n");
+        string original = gs.SourceCode!;
+        var result = LegacyDx11GeometryInterfaceLinker.Link(pass);
+        Assert.True(result.Success, result.Diagnostic);
+        Assert.Equal(2, result.CompatibleTriples);
+        Assert.Equal(1, result.AddedPaddingFields);
+        Assert.Equal(6, result.SourceProofs.Count);
+        var changed = Assert.Single(result.SourceProofs, p => p.BeforeSha256 != p.AfterSha256);
+        Assert.Equal("Geometry", changed.Stage);
+        Assert.Equal(gs.BlobIndex, changed.BlobIndex);
+        Assert.Equal(["TEXCOORD0"], changed.PaddingSemantics);
+        const string firstField = "    uint vrcr_io_43_SV_InstanceID : TEXCOORD4;";
+        string newline = original.Contains("\r\n") ? "\r\n" : "\n";
+        Assert.Equal(original.Replace(firstField,
+            "    float4 _ruri_geometry_padding_TEXCOORD0 : TEXCOORD0;" + newline + firstField), gs.SourceCode);
+        var exact = LegacyDx11GeometryInterfaceLinker.Link(pass, allowPadding: false);
+        Assert.True(exact.Success, exact.Diagnostic);
+        Assert.Equal("EXACT_SOURCE_CHAIN_VALIDATED", exact.Status);
+        Assert.Equal(0, exact.AddedPaddingFields);
+        Assert.All(exact.SourceProofs, p => Assert.Equal(p.BeforeSha256, p.AfterSha256));
+        var stats = new List<ShaderLabStageStatistics>();
+        string source = Write(shader, stats);
+        Assert.Equal(["#pragma multi_compile _ STEREO_INSTANCING_ON"], Pragmas(source));
+        Assert.Equal(3, stats.Count);
+        Assert.All(stats, s => Assert.Equal(ProtectedKeyword, Assert.Single(s.Decisions).Disposition));
+        AssertRoutes(shader, source, [0, 1]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void InstanceAttributeSurvivesLineDirectiveWithOrWithoutSignedInvocation(bool readInvocation)
+    {
+        var pass = EmissionPass("entry_stream.Append(o);");
+        var gs = pass.ProgGeometry!.SubPrograms.Single();
+        string input = "static int vrcr_gs_primitive_27;\n"
+            + (readInvocation ? "static int vrcr_gs_invocation_12;\n" : "")
+            + gs.SourceCode!.Replace("[maxvertexcount", "[instance(4)]\n#line 32 \"geometry.hlsl\"\n[maxvertexcount");
+        var inputs = new List<HlslGeometrySystemInputs.Input> { new(BuiltIn.PrimitiveId, 27, "int") };
+        if (readInvocation) inputs.Add(new(BuiltIn.InvocationId, 12, "int"));
+        string source = HlslGeometrySystemInputs.Restore(input, new(inputs, 4, new("triangle", 3)));
+        Assert.Contains("vrcr_gs_primitive_27 = asint(_ruri_geometry_primitive_id);", source);
+        Assert.Equal(readInvocation, source.Contains("SV_GSInstanceID"));
+        if (readInvocation) Assert.Contains(", int vrcr_gs_invocation_12_param : SV_GSInstanceID", source);
+        gs.SourceCode = source;
+        var result = LegacyDx11GeometryInterfaceLinker.Link(pass, allowPadding: false);
+        Assert.True(result.Success, result.Diagnostic);
+        Assert.Equal(source, gs.SourceCode);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LegacyPrimitiveExtractionAfterInvocationRequiresSeparateTarget(bool alias)
+    {
+        var pass = EmissionPass("entry_stream.Append(o);");
+        var gs = pass.ProgGeometry!.SubPrograms.Single();
+        string target = alias ? "vrcr_gs_invocation_12" : "primitive";
+        string input = "static uint vrcr_gs_invocation_12;\n" + (alias ? "" : "static uint primitive;\n")
+            + gs.SourceCode!.Replace("float4 v : TEXCOORD0;", $"float4 v : TEXCOORD0;\n    uint {target} : SV_PrimitiveID;")
+                .Replace("SPIRV_Cross_Output o;", $"{target} = stage_input.{target};\n    SPIRV_Cross_Output o;");
+        gs.SourceCode = HlslGeometrySystemInputs.Restore(input,
+            new([new(BuiltIn.InvocationId, 12, "uint")], 4, new("triangle", 3)));
+        if (alias)
+        {
+            Assert.Equal("UNSUPPORTED_GEOMETRY_PRIMITIVE_ID_GLUE", AssertGeometryRollback(pass));
+            return;
+        }
+        var result = LegacyDx11GeometryInterfaceLinker.Link(pass);
+        Assert.True(result.Success, result.Diagnostic);
+        Assert.Contains("SV_GSInstanceID, uint _ruri_geometry_primitive_id : SV_PrimitiveID)", gs.SourceCode);
+        Assert.Contains("primitive = _ruri_geometry_primitive_id;", gs.SourceCode);
+        Assert.DoesNotContain("stage_input.primitive", gs.SourceCode);
+        var exact = LegacyDx11GeometryInterfaceLinker.Link(pass, allowPadding: false);
+        Assert.True(exact.Success, exact.Diagnostic);
+    }
+
+    [Theory]
+    [InlineData("[instance(32)]", "[instance(0)]")]
+    [InlineData("[instance(32)]", "[instance(33)]")]
+    [InlineData("[instance(32)]", "[instance(32)][instance(32)]")]
+    [InlineData("[maxvertexcount(144)]", "")]
+    [InlineData("[maxvertexcount(144)]", "[maxvertexcount(1025)]")]
+    [InlineData("[maxvertexcount(144)]", "[maxvertexcount(144)][maxvertexcount(144)]")]
+    [InlineData("vrcr_gs_invocation_178_param", "_ruri_geometry_primitive_id")]
+    [InlineData("vrcr_gs_invocation_178 = vrcr_gs_invocation_178_param;", "vrcr_gs_primitive_174 = vrcr_gs_invocation_178_param;")]
+    [InlineData("SV_GSInstanceID", "SV_PrimitiveID")]
+    [InlineData("SV_GSInstanceID", "TEXCOORD9")]
+    [InlineData("uint vrcr_gs_invocation_178_param", "float vrcr_gs_invocation_178_param")]
+    [InlineData(" = vrcr_gs_invocation_178_param;", " = 0u;")]
+    [InlineData("static uint vrcr_gs_primitive_174", "static float vrcr_gs_primitive_174")]
+    [InlineData("geometry_stream.Append(o);", "return;")]
+    [InlineData("triangle SPIRV_Cross_Input", "line SPIRV_Cross_Input")]
+    public void UnprovenInstancedGeometryRollsBackEveryStage(string before, string after)
+    {
+        var pass = Pass(StereoGeometry());
+        var gs = pass.ProgGeometry!.SubPrograms[1];
+        Assert.Contains(before, gs.SourceCode);
+        gs.SourceCode = gs.SourceCode!.Replace(before, after);
+        AssertGeometryRollback(pass);
+    }
+
+    private static string AssertGeometryRollback(UnitySerializedPass pass)
+    {
+        var rows = pass.EnumerateProgramSlots().SelectMany(s => s.Program.SubPrograms).ToArray();
+        var original = rows.Select(r => r.SourceCode).ToArray();
+        var result = LegacyDx11GeometryInterfaceLinker.Link(pass);
+        Assert.False(result.Success);
+        Assert.Equal(original, rows.Select(r => r.SourceCode));
+        Assert.Empty(result.SourceProofs);
+        Assert.Equal(0, result.CompatibleTriples);
+        Assert.Equal(0, result.AddedPaddingFields);
+        Assert.Equal(0, result.ReorderedInterfaces);
+        Assert.Equal(0, result.PropagatedFlatFields);
+        return result.Diagnostic;
     }
 
     private static void AssertEmissionRejected(UnitySerializedPass pass)
