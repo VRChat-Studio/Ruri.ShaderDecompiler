@@ -4,7 +4,6 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Ruri.ShaderTools.Pipeline.Naming;
 using Ruri.ShaderTools.Spirv;
-using Ruri.ShaderTools.Spirv.ConstantBuffers;
 using Ruri.ShaderTools.Spirv.Interstage;
 using Ruri.ShaderTools.Spirv.SymbolInjection;
 using Silk.NET.SPIRV;
@@ -22,7 +21,6 @@ namespace Ruri.ShaderTools.Pipeline;
 internal static class HlslGeometrySystemInputs
 {
     private const uint DecorationFlat = 14;
-    private const ushort OpDecorateString = 5632, OpMemberDecorateString = 5633;
 
     internal sealed record Input(BuiltIn Kind, uint Id, string HlslType)
     {
@@ -198,7 +196,6 @@ internal static class HlslGeometrySystemInputs
         Plan? plan = needsPlan ? new Plan(inputs.Values.ToArray(), invocations,
             GeometryVertexInput.Analyze(module, entryId, inputTypes, definitions, inputs.Keys),
             inputTypes.Count == inputs.Count) : null;
-        BufferDeclarations.Order(module, id => definitions.GetValueOrDefault(id));
 
         // Share a pointer declaration for equal scalar types, before the first use.
         var privatePointers = new Dictionary<uint, uint>();
@@ -229,15 +226,8 @@ internal static class HlslGeometrySystemInputs
             entry.SetWords(newEntryWords);
         }
 
-        // Annotations cannot be replaced with OpNop. Also discard any global
-        // placeholders left by earlier passes, only in this emission copy.
-        inFunction = false;
-        module.Instructions.RemoveAll(i =>
-        {
-            if (i.OpCode == OpFunction) inFunction = true;
-            if (i.OpCode == OpFunctionEnd) inFunction = false;
-            return i.OpCode == OpDecorate && inputs.ContainsKey(i[1]) || i.OpCode == OpNop && !inFunction;
-        });
+        module.Instructions.RemoveAll(i => i.OpCode == OpDecorate && inputs.ContainsKey(i[1]));
+        SpirvModuleNormalizer.Normalize(module);
 
         var names = inputs.Values.Select(i => new NamePatch(i.Id, i.SentinelName)).ToArray();
         byte[] rewritten = DebugNameInjector.Inject(module.ToBytes(), names, []);

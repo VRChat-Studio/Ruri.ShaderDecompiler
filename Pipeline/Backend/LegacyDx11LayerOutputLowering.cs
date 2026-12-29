@@ -46,7 +46,7 @@ internal static class LegacyDx11LayerOutputLowering
 
         // The translator emits both a location and a built-in for one DXBC field.
         // Elide the location only if its writes are immediately mirrored with no other uses.
-        var redundant = new List<SpirvInstruction>();
+        var redundant = new HashSet<SpirvInstruction>();
         bool awaitingMirror = false;
         uint value = 0;
         foreach (var instruction in module.Instructions)
@@ -77,7 +77,9 @@ internal static class LegacyDx11LayerOutputLowering
         uint[] words = entry.Words[..interfaceStart].ToArray().Concat(entryIds.ToArray().Where(id => id != duplicate)).ToArray();
         words[0] = MakeInstructionWord(OpEntryPoint, checked((ushort)words.Length));
         entry.SetWords(words);
-        foreach (var instruction in redundant) instruction.MakeNop();
+        module.Instructions.RemoveAll(i => i.OpCode != OpStore && redundant.Contains(i));
+        foreach (var instruction in redundant)
+            if (instruction.OpCode == OpStore) instruction.MakeNop();
         return module.ToBytes();
     }
 }

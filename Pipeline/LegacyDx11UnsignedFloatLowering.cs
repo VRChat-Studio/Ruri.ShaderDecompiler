@@ -15,13 +15,11 @@ internal static class LegacyDx11UnsignedFloatLowering
         var reader = new SpirvModule.InstructionReader(SpirvModule.ReadWords(bytes));
         while (reader.MoveNext() && reader.OpCode == SpvOpCode.OpCapability)
             if (reader.Current is [_, (uint)Silk.NET.SPIRV.Capability.Int64])
-                return Apply(bytes, preserveSnapshotLayout: false);
+                return Apply(bytes);
         return bytes;
     }
 
-    public static byte[] Apply(byte[] bytes) => Apply(bytes, preserveSnapshotLayout: true);
-
-    private static byte[] Apply(byte[] bytes, bool preserveSnapshotLayout)
+    public static byte[] Apply(byte[] bytes)
     {
         // SpirvModule.Parse stops at malformed tails; do not normalize such input.
         var words = MemoryMarshal.Cast<byte, uint>(bytes.AsSpan());
@@ -73,16 +71,8 @@ internal static class LegacyDx11UnsignedFloatLowering
         }
         if (!changed) return bytes;
 
-        // Preserve the historical SM 50 snapshot layout. In an emission copy
-        // delete retired debug names outright, since OpNop requires a block.
-        module.Instructions.RemoveAll(i =>
-        {
-            if (i.OpCode != SpvOpCode.OpName || i.WordCount < 2 ||
-                definitions.GetValueOrDefault(i[1])?.OpCode != SpvOpCode.OpNop) return false;
-            if (!preserveSnapshotLayout) return true;
-            i.MakeNop();
-            return false;
-        });
+        module.Instructions.RemoveAll(i => i.OpCode == SpvOpCode.OpName && i.WordCount >= 2 &&
+            definitions.GetValueOrDefault(i[1])?.OpCode == SpvOpCode.OpNop);
         // Unused Int64 type/capability declarations are left intact. Never prune true64.
         return module.ToBytes();
     }

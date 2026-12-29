@@ -44,6 +44,8 @@ public static class SpvOpCode
     public const ushort OpTypeStruct = 30;
     public const ushort OpTypeOpaque = 31;
     public const ushort OpTypePointer = 32;
+    public const ushort OpTypeFunction = 33;
+    public const ushort OpTypeForwardPointer = 39;
 
     // --- constants --------------------------------------------------------
     public const ushort OpConstantTrue = 41;
@@ -55,6 +57,8 @@ public static class SpvOpCode
     public const ushort OpSpecConstantTrue = 48;
     public const ushort OpSpecConstantFalse = 49;
     public const ushort OpSpecConstant = 50;
+    public const ushort OpSpecConstantComposite = 51;
+    public const ushort OpSpecConstantOp = 52;
 
     // --- memory -----------------------------------------------------------
     public const ushort OpVariable = 59;
@@ -103,6 +107,9 @@ public static class SpvOpCode
     public const ushort OpDecorationGroup = 73;
     public const ushort OpGroupDecorate = 74;
     public const ushort OpGroupMemberDecorate = 75;
+    public const ushort OpDecorateId = 332;
+    public const ushort OpDecorateString = 5632;
+    public const ushort OpMemberDecorateString = 5633;
 
     // --- composite --------------------------------------------------------
     public const ushort OpVectorShuffle = 79;

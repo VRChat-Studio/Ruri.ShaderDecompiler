@@ -103,6 +103,7 @@ internal sealed class ConstantBufferStructurer
             _resolvedBlockNames[entry.Key] = entry.Value;
         }
 
+        SpirvModuleNormalizer.Normalize(context.Module, context.MergedUniforms);
         return context.Module.ToBytes();
     }
 

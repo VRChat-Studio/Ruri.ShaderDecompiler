@@ -128,23 +128,12 @@ internal static class AliasedBindingMergeStage
 
     private static void RetireAliases(StructuringContext context, HashSet<uint> aliases)
     {
-        List<SpirvInstruction> instructions = context.Module.Instructions;
-        for (int i = 0; i < instructions.Count; i++)
+        context.Module.Instructions.RemoveAll(instruction => instruction.OpCode switch
         {
-            SpirvInstruction instruction = instructions[i];
-            bool targetsAlias = instruction.OpCode switch
-            {
-                SpvOpCode.OpVariable => instruction.WordCount >= 3 && aliases.Contains(instruction[2]),
-                SpvOpCode.OpDecorate => instruction.WordCount >= 2 && aliases.Contains(instruction[1]),
-                SpvOpCode.OpName => instruction.WordCount >= 2 && aliases.Contains(instruction[1]),
-                _ => false,
-            };
-
-            if (targetsAlias)
-            {
-                instruction.MakeNop();
-            }
-        }
+            SpvOpCode.OpVariable => instruction.WordCount >= 3 && aliases.Contains(instruction[2]),
+            SpvOpCode.OpDecorate or SpvOpCode.OpName => instruction.WordCount >= 2 && aliases.Contains(instruction[1]),
+            _ => false,
+        });
 
         // Drop them from the shape too, so the matching stage cannot re-claim one.
         foreach (uint alias in aliases)

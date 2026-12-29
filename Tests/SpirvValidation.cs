@@ -4,6 +4,22 @@ namespace Ruri.ShaderTools.Tests;
 
 internal static class SpirvValidation
 {
+    internal static void AssertCapturedStages(DecompileResult result)
+    {
+        AssertValid(result.SpirvAfterFrontend, nameof(result.SpirvAfterFrontend));
+        AssertValid(result.SpirvAfterStructuring, nameof(result.SpirvAfterStructuring));
+        AssertValid(result.SpirvAfterSymbolInjection, nameof(result.SpirvAfterSymbolInjection));
+        AssertValid(result.FinalSpirv, nameof(result.FinalSpirv));
+    }
+
+    internal static void AssertValid(byte[]? bytes, string stage)
+    {
+        const string tool = "/usr/bin/spirv-val";
+        Assert.True(bytes is { Length: >= 20 }, $"{stage} has no complete SPIR-V header.");
+        Assert.True(File.Exists(tool), $"Required validator {tool} is missing.");
+        Validate(bytes, tool, "-", stage);
+    }
+
     internal static bool ToolAvailable(string tool)
     {
         if ((Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator)
@@ -16,12 +32,19 @@ internal static class SpirvValidation
     {
         string tool = OperatingSystem.IsWindows() ? "spirv-val.exe" : "spirv-val";
         if (!ToolAvailable(tool)) return;
+        Validate(bytes, tool, $"--target-env {environment} -", environment);
+    }
+
+    private static void Validate(byte[] bytes, string tool, string arguments, string stage)
+    {
         using var validator = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
-            tool, $"--target-env {environment} -") { RedirectStandardInput = true, RedirectStandardError = true })!;
+            tool, arguments) { RedirectStandardInput = true, RedirectStandardError = true })!;
+        var diagnostics = validator.StandardError.ReadToEndAsync();
         validator.StandardInput.BaseStream.Write(bytes);
         validator.StandardInput.Close();
-        string error = validator.StandardError.ReadToEnd();
         validator.WaitForExit();
-        Assert.True(validator.ExitCode == 0, error);
+        string error = diagnostics.GetAwaiter().GetResult();
+        Assert.True(validator.ExitCode == 0,
+            $"{stage} ({bytes.Length} bytes, version 0x{BitConverter.ToUInt32(bytes, 4):X}) {error}");
     }
 }
