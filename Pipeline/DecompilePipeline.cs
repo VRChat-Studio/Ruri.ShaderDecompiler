@@ -74,7 +74,7 @@ internal sealed class DecompilePipeline
 
             stage = DecompileStage.ConstantBufferStructuring;
             // Rewrite already normalizes with the alias map, including on early exits.
-            byte[] structured = Structure(spirv, symbols);
+            byte[] structured = Structure(spirv, symbols, format == ShaderBinaryFormat.Dxbc ? binary : null);
             deepestModule = structured;
             if (captureStages) result.SpirvAfterStructuring = structured;
 
@@ -162,11 +162,12 @@ internal sealed class DecompilePipeline
     // the same message with the patch plan and built-in decorations attached
     // usually is not.
 
-    private byte[] Structure(byte[] spirv, SerializedProgramData symbols)
+    private byte[] Structure(byte[] spirv, SerializedProgramData symbols, byte[]? dxbc)
     {
         try
         {
-            return _structurer.Rewrite(spirv, symbols);
+            return _structurer.Rewrite(spirv, symbols,
+                dxbc is null ? null : binding => DxbcConstantBuffer.DynamicRegisterCount(dxbc, binding));
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
