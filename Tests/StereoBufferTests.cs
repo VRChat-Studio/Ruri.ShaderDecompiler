@@ -165,15 +165,57 @@ public sealed class StereoBufferTests
         Assert.Equal(new uint[] { 0, 1, 2 }, read.Words[6..].ToArray().Select(id => constants.IdToValue[id]));
     }
 
-    [Fact]
-    public void NativeSpirvAndOtherTargetsKeepBaseInstance()
+    [Theory]
+    [InlineData(50)]
+    [InlineData(51)]
+    [InlineData(60)]
+    public void DxbcDrawIdsAreLoweredOnlyForEmission(uint model)
     {
-        var frontend = Emit(VertexDxbc, Stereo()).SpirvAfterFrontend!;
-        foreach (var result in new[] { Emit(frontend, Stereo()), Emit(VertexDxbc, Stereo(), 51) })
+        var result = Emit(VertexDxbc, Stereo(), model);
+        Assert.Contains(": SV_InstanceID", result.SourceCode);
+        Assert.DoesNotContain("SPIRV_Cross_VertexInfo", result.SourceCode);
+        Assert.DoesNotContain("BaseInstance", result.SourceCode);
+        Assert.Equal(result.SpirvAfterSymbolInjection, result.FinalSpirv);
+        var module = SpirvModule.Parse(result.FinalSpirv!);
+        Assert.Contains(module.Instructions, i => i.OpCode == OpDecorate && i[2] == Decoration.BuiltIn
+            && i[3] == (uint)Silk.NET.SPIRV.BuiltIn.BaseInstance);
+        Assert.Contains(module.Instructions, i => i.OpCode == OpISub);
+
+        var native = Emit(result.SpirvAfterFrontend!, Stereo(), model);
+        Assert.Contains("SPIRV_Cross_VertexInfo", native.SourceCode);
+        Assert.Contains(" - uint(gl_BaseInstance", native.SourceCode);
+    }
+
+    [Fact]
+    public void DefaultOptionsLowerAutoDetectedDxbcDrawIds()
+    {
+        using var decompiler = new ShaderDecompiler();
+        var result = decompiler.Decompile(VertexDxbc, new DecompileOptions());
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.Contains(": SV_InstanceID", result.SourceCode);
+        Assert.DoesNotContain("SPIRV_Cross_VertexInfo", result.SourceCode);
+        Assert.DoesNotContain("BaseInstance", result.SourceCode);
+    }
+
+    [Fact]
+    public void VertexIndexCompensationUsesTheVertexSignatureAndLeavesItsInputIntact()
+    {
+        var dxbc = VertexDxbc.ToArray();
+        int input = dxbc.AsSpan().IndexOf("ISGN"u8) + 8 + 8;
+        dxbc[input + 8] = 6; // D3D_NAME_VERTEX_ID
+        "SV_VertexID\0"u8.CopyTo(dxbc.AsSpan(dxbc.AsSpan().IndexOf("SV_InstanceID"u8)));
+        var module = SpirvModule.Parse(Emit(VertexDxbc, Stereo()).SpirvAfterFrontend!);
+        foreach (var i in module.Instructions.Where(i => i.OpCode == OpDecorate && i[2] == Decoration.BuiltIn))
         {
-            Assert.Contains("SPIRV_Cross_VertexInfo", result.SourceCode);
-            Assert.Contains(" - uint(gl_BaseInstance", result.SourceCode);
+            if (i[3] == (uint)Silk.NET.SPIRV.BuiltIn.InstanceIndex) i[3] = (uint)Silk.NET.SPIRV.BuiltIn.VertexIndex;
+            if (i[3] == (uint)Silk.NET.SPIRV.BuiltIn.BaseInstance) i[3] = (uint)Silk.NET.SPIRV.BuiltIn.BaseVertex;
         }
+        byte[] original = module.ToBytes();
+        var lowered = SpirvModule.Parse(LegacyDx11DrawIdLowering.Apply(original, dxbc));
+        Assert.Equal(module.ToBytes(), original);
+        Assert.DoesNotContain(lowered.Instructions, i => i.OpCode == OpISub);
+        Assert.DoesNotContain(lowered.Instructions, i => i.OpCode == OpDecorate && i[2] == Decoration.BuiltIn
+            && i[3] == (uint)Silk.NET.SPIRV.BuiltIn.BaseVertex);
     }
 
     [Theory]

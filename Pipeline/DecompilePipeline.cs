@@ -104,7 +104,7 @@ internal sealed class DecompilePipeline
             EmissionPlan plan = BuildPlan(language, entry, shaderModel, frontend.InputSignature, options.VertexInputs, flattened);
             // Vulkan draw indices include their base. Preserve that
             // representation in the snapshots and undo it only for DXBC HLSL.
-            byte[] emission = format == ShaderBinaryFormat.Dxbc && shaderModel == 50
+            byte[] emission = format == ShaderBinaryFormat.Dxbc
                 && language == EmitLanguage.Hlsl && entry.Stage == PipelineStage.Vertex
                 ? LegacyDx11DrawIdLowering.Apply(injected, binary)
                 : injected;
