@@ -47,7 +47,9 @@ internal static class FlatAccessChainParser
             slotIndex = FirstIndexSlot + 1;
         }
 
-        if (!SlotExpressionDecomposer.TryParse(instruction[slotIndex], constants, definitions, out SlotExpression slot))
+        uint componentId = instruction.WordCount == slotIndex + 2 ? instruction[slotIndex + 1] : 0;
+        if (!SlotExpressionDecomposer.TryParseRegister(instruction[slotIndex], componentId, constants, definitions,
+            out SlotExpression slot, out int? splitLane))
         {
             return false;
         }
@@ -60,6 +62,12 @@ internal static class FlatAccessChainParser
         var extraIndices = new List<int>();
         for (int operand = slotIndex + 1; operand < instruction.WordCount; operand++)
         {
+            if (splitLane is int lane)
+            {
+                extraIndices.Add(lane);
+                continue;
+            }
+
             if (constants.TryGetValue(instruction[operand], out uint value))
             {
                 if (value > 3) return false;
@@ -79,7 +87,7 @@ internal static class FlatAccessChainParser
         accessPath = new FlatAccessPath
         {
             RegisterId = instruction[slotIndex],
-            ComponentId = extraIndices.Count == 1 ? instruction[slotIndex + 1] : 0,
+            ComponentId = componentId,
             Slot = slot,
             ExtraIndices = extraIndices,
         };

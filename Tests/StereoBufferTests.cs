@@ -86,6 +86,51 @@ public sealed partial class StereoBufferTests
     }
 
     [Theory]
+    [InlineData(50)]
+    [InlineData(51)]
+    public void UniformEyeDxbcRecoversBothScalarAndVectorViewsOfStereoGlobals(uint model)
+    {
+        // Minimal vs_5_0 reproduction of the VertexLit aliasing pattern.
+        // r = asuint(cb4[0].x) << 2
+        // position = cb3[r+8] * cb3[r+16].yyyy + cb3[r+24]
+        var dxbc = Convert.FromBase64String("""
+            RFhCQwAAAAAAAAAAAAAAAAAAAAABAAAAOAEAAAMAAAAsAAAAPAAAAHAAAABJU0dOCAAAAAAAAAAIAAAAT1NHTiwA
+            AAABAAAACAAAACAAAAAAAAAAAQAAAAMAAAAAAAAADwAAAFNWX1BPU0lUSU9OAFNIRVjAAAAAUAABADAAAABZCAAE
+            Ro4gAAMAAAAgAAAAWQAABEaOIAAEAAAAAQAAAGcAAATyIBAAAAAAAAEAAABoAAACAgAAACkAAAgSABAAAAAAAAqA
+            IAAEAAAAAAAAAAFAAAACAAAAOAAADfIAEAABAAAARo4gBgMAAAAIAAAACgAQAAAAAABWhSAGAwAAABAAAAAKABAA
+            AAAAAAAAAAryIBAAAAAAAEYOEAABAAAARo4gBgMAAAAYAAAACgAQAAAAAAA+AAAB
+            """);
+        var symbols = Stereo();
+        symbols.BufferBindingParameters.Add(new("UnityStereoEyeIndex", 4));
+        symbols.ConstantBufferParameters.Add(new("UnityStereoEyeIndex", [],
+            [new("unity_StereoEyeIndex", ShaderParamType.Int, 0, 1)], [], 16));
+        symbols.ConstantBufferParameters[0].MatrixParameters =
+        [
+            new("unity_StereoMatrixV", ShaderParamType.Float, 128, 2, 4, 4),
+            new("unity_StereoMatrixInvV", ShaderParamType.Float, 256, 2, 4, 4),
+            .. symbols.ConstantBufferParameters[0].MatrixParameters,
+        ];
+
+        var result = Emit(dxbc, symbols, model);
+        Assert.Contains("[UnityStereoGlobals] using serialized size 1088 bytes (68 registers)", result.StructuringLog);
+        Assert.Contains("int unity_StereoEyeIndex : packoffset(c0)", result.SourceCode);
+        Assert.DoesNotContain("4096", result.SourceCode);
+        var module = SpirvModule.Parse(result.FinalSpirv!);
+        var layout = ModuleLayout.Read(module);
+        var stereo = Assert.Single(layout.Blocks, b => b.Binding == 3);
+        var members = layout.MembersOf(stereo.StructType);
+        Assert.Equal(new uint?[] { 0, 128, 256, 384, 512 }, members.Select(m => m.Offset));
+        var constants = ConstantValueMap.Build(module);
+        var defs = ResultIdTable.Build(module);
+        Assert.Equal(new uint[] { 8, 2, 2, 2, 36 },
+            members.Select(m => constants.IdToValue[defs.DefinitionOf(m.Type)![3]]));
+        foreach (var (matrix, slot) in new[] { ("V", 8), ("InvV", 16), ("VP", 24) })
+            Assert.Matches($@"column_major float4x4 unity_StereoMatrix{matrix}\[2u?\] : packoffset\(c{slot}\)", result.SourceCode);
+        Assert.Contains(module.Instructions, i => i.OpCode == OpBitwiseAnd && constants.IdToValue[i[4]] == 0x03ffffff);
+        Assert.DoesNotContain(module.Instructions, i => i.OpCode == OpShiftRightLogical);
+    }
+
+    [Theory]
     [InlineData(3, 4, 50)]
     [InlineData(4, 3, 50)]
     [InlineData(2, 4, 50)]

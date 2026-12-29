@@ -19,6 +19,243 @@ public sealed partial class StereoBufferTests
         return new ConstantBufferStructurer().Rewrite(module.ToBytes(), symbols);
     }
 
+    // FlatVertex defines %22 = index and %24 = index*stride + offset.
+    private static SpirvModule ShiftedVertex(uint stride, uint offset, uint shift = 4, uint? mask = null)
+    {
+        var module = SpirvModule.Parse(FlatVertex(offset, indexed: true, stride: stride, mask: mask));
+        var chain = module.Instructions.Single(i => i.OpCode == OpAccessChain);
+        uint amount = new SpirvTypeInterner(module).InternUIntConstant(shift);
+        module.Instructions.Insert(module.Instructions.IndexOf(chain),
+            Instruction(module, OpShiftRightLogical, 5, 26, 24, amount));
+        chain[5] = 26;
+        return module;
+    }
+
+    private static void SplitScalarRead(SpirvModule module)
+    {
+        var types = new SpirvTypeInterner(module);
+        uint two = types.InternUIntConstant(2), three = types.InternUIntConstant(3);
+        uint pointer = types.InternUniformPointer(3);
+        var chain = module.Instructions.Single(i => i.OpCode == OpAccessChain);
+        var load = module.Instructions.Single(i => i.OpCode == OpLoad && i[3] == chain[2]);
+        module.Instructions.InsertRange(module.Instructions.IndexOf(chain), [
+            Instruction(module, OpShiftRightLogical, 5, 32, chain[5], two),
+            Instruction(module, OpBitwiseAnd, 5, 33, chain[5], three),
+        ]);
+        chain.SetWords([MakeInstructionWord(OpAccessChain, 7), pointer, 60, 50, 6, 32, 33]);
+        load.SetWords([MakeInstructionWord(OpLoad, 4), 3, 35, 60]);
+        module.Instructions.Insert(module.Instructions.IndexOf(load) + 1,
+            Instruction(module, OpCompositeConstruct, 4, 70, 35, 35, 35, 35));
+    }
+
+    [Fact]
+    public void UnboundedByteAddressRecoversVectorWithoutInventingAnIndexBound()
+    {
+        var module = ShiftedVertex(16, 128);
+        var chain = module.Instructions.Single(i => i.OpCode == OpAccessChain);
+        var constants = ConstantValueMap.Build(module);
+        var defs = ResultIdTable.Build(module);
+        Assert.True(SlotExpressionDecomposer.TryParse(26, constants, defs, out var ordinary));
+        Assert.True(ordinary.IsOpaque);
+        Assert.True(FlatAccessChainParser.TryParse(chain, constants, defs, out var path));
+        Assert.Equal(22u, path.Slot.DynamicIndexId);
+        Assert.Equal(8, path.Slot.ConstantRegisterOffset);
+        Assert.Equal(1, path.Slot.DynamicIndexStride);
+        Assert.Null(path.Slot.IndexMaximum);
+        Assert.Null(path.Slot.IndexMask);
+        Assert.Equal(1u << 28, path.Slot.RegisterModulus);
+
+        var symbols = Vectors("Lights", 256, new VectorParameter("Colors", ShaderParamType.Float, 128, 8, 4));
+        var result = Emit(module.ToBytes(), symbols);
+        Assert.Contains("using serialized size 256 bytes", result.StructuringLog);
+        Assert.Matches(@"float4 Colors\[8u?\] : packoffset\(c8\)", result.SourceCode);
+        var rewritten = SpirvModule.Parse(result.FinalSpirv!);
+        var read = Assert.Single(rewritten.Instructions, i => i.OpCode == OpAccessChain);
+        var and = ResultIdTable.Build(rewritten).DefinitionOf(read[5])!;
+        Assert.Equal(OpBitwiseAnd, and.OpCode);
+        Assert.Equal(22u, and[3]);
+        Assert.Equal(0x0fffffffu, ConstantValueMap.Build(rewritten).IdToValue[and[4]]);
+        ValidateIfAvailable(result.FinalSpirv!, "spv1.0");
+    }
+
+    [Theory]
+    [InlineData(0, 3)]
+    [InlineData(1, 0)]
+    [InlineData(2, 1)]
+    [InlineData(3, 2)]
+    public void NestedByteAndScalarShiftsPreserveMatrixLaneAndWrappedIndex(uint lane, uint column)
+    {
+        uint offset = 384 + column * 16 + lane * 4;
+        var module = ShiftedVertex(64, offset, 2);
+        SplitScalarRead(module);
+        var and = module.Instructions.Single(i => i.OpCode == OpBitwiseAnd);
+        if (lane % 2 == 1) (and[3], and[4]) = (and[4], and[3]);
+        var result = StructureStereo(module);
+        var rewritten = SpirvModule.Parse(result);
+        var constants = ConstantValueMap.Build(rewritten);
+        var read = Assert.Single(rewritten.Instructions, i => i.OpCode == OpAccessChain);
+        Assert.Equal(8, read.WordCount);
+        Assert.Equal(lane, constants.IdToValue[read[6]]);
+        Assert.Equal(column, constants.IdToValue[read[7]]);
+        var eye = ResultIdTable.Build(rewritten).DefinitionOf(read[5])!;
+        Assert.Equal(OpBitwiseAnd, eye.OpCode);
+        Assert.Equal(22u, eye[3]);
+        uint mask = constants.IdToValue[eye[4]];
+        Assert.Equal(0x03ffffffu, mask);
+        foreach (uint x in new uint[] { 0, 1, 1u << 26, (1u << 26) + 1, 0x80000001 })
+            Assert.Equal(unchecked(64 * x + offset), 384 + (x & mask) * 64 + column * 16 + lane * 4);
+        ValidateIfAvailable(result, "spv1.0");
+    }
+
+    [Theory]
+    [InlineData(OpIAdd, 0)]
+    [InlineData(OpBitwiseOr, 3)]
+    public void ScalarizedRegisterRecoversOnlyTheSurvivingIndexBits(ushort combine, uint lane)
+    {
+        // j = (((i << 2) + 24) << 2) | lane
+        var module = SpirvModule.Parse(FlatVertex(24, indexed: true, shiftBeforeMask: 2));
+        var chain = module.Instructions.Single(i => i.OpCode == OpAccessChain);
+        uint component = new SpirvTypeInterner(module).InternUIntConstant(lane);
+        module.Instructions.InsertRange(module.Instructions.IndexOf(chain), [
+            Instruction(module, OpShiftLeftLogical, 5, 25, 24, 29),
+            Instruction(module, combine, 5, 26, 25, component),
+        ]);
+        chain[5] = 26;
+        SplitScalarRead(module);
+        var rewritten = SpirvModule.Parse(StructureStereo(module));
+        var read = Assert.Single(rewritten.Instructions, i => i.OpCode == OpAccessChain);
+        var constants = ConstantValueMap.Build(rewritten);
+        var eye = ResultIdTable.Build(rewritten).DefinitionOf(read[5])!;
+        Assert.Equal(OpBitwiseAnd, eye.OpCode);
+        Assert.Equal(0x0fffffffu, constants.IdToValue[eye[4]]);
+        Assert.Equal(lane, constants.IdToValue[read[6]]);
+        Assert.Equal(0u, constants.IdToValue[read[7]]);
+    }
+
+    [Theory]
+    [InlineData(0x40000000u, 28, false)]
+    [InlineData(64u, 4, true)]
+    [InlineData(63u, 4, false)]
+    [InlineData(64u, 3, false)]
+    public void UnprovenRegisterShiftsRemainOpaque(uint stride, uint shift, bool arithmetic)
+    {
+        var module = ShiftedVertex(stride, 0, shift);
+        var op = module.Instructions.Single(i => i.OpCode == OpShiftRightLogical);
+        if (arithmetic) module.Instructions[module.Instructions.IndexOf(op)] =
+            Instruction(module, OpShiftRightArithmetic, 5, 26, 24, op[4]);
+        var chain = module.Instructions.Single(i => i.OpCode == OpAccessChain);
+        Assert.True(FlatAccessChainParser.TryParse(chain, ConstantValueMap.Build(module),
+            ResultIdTable.Build(module), out var path));
+        Assert.True(path.Slot.IsOpaque);
+        Assert.Null(path.Slot.RegisterModulus);
+        Assert.Equal(26u, path.Slot.DynamicIndexId);
+    }
+
+    [Theory]
+    [InlineData(0x40000000u, 4u, 2u)]
+    [InlineData(0x10000000u, 16u, 4u)]
+    public void FailedMaskedRangeProofCannotRetryAsUnbounded(uint mask, uint stride, uint bits)
+    {
+        var module = ShiftedVertex(stride, 0, bits, mask);
+        var chain = module.Instructions.Single(i => i.OpCode == OpAccessChain);
+        Assert.True(FlatAccessChainParser.TryParse(chain, ConstantValueMap.Build(module),
+            ResultIdTable.Build(module), out var path));
+        Assert.True(path.Slot.IsOpaque);
+        Assert.Null(path.Slot.RegisterModulus);
+        Assert.Null(path.Slot.IndexMaximum);
+        Assert.Equal(26u, path.Slot.DynamicIndexId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SplitLaneRequiresTheSameScalarAndExactMask(bool otherScalar)
+    {
+        var module = ShiftedVertex(64, 388, 2);
+        SplitScalarRead(module);
+        var lane = module.Instructions.Single(i => i.OpCode == OpBitwiseAnd);
+        if (otherScalar) lane[3] = 22;
+        else lane[4] = new SpirvTypeInterner(module).InternUIntConstant(7);
+        var chain = module.Instructions.Single(i => i.OpCode == OpAccessChain);
+        Assert.False(FlatAccessChainParser.TryParse(chain, ConstantValueMap.Build(module),
+            ResultIdTable.Build(module), out _));
+    }
+
+    [Theory]
+    [InlineData("gap", 16)]
+    [InlineData("struct", 16)]
+    [InlineData("matrix3", 48)]
+    public void ModularAddressRequiresAnAuthoredArrayWithStableColumn(string kind, uint stride)
+    {
+        var symbols = Vectors("Views", 192);
+        var buffer = symbols.ConstantBufferParameters[0];
+        if (kind == "gap") buffer.VectorParameters = [new("Tail", ShaderParamType.Float, 128, 4)];
+        if (kind == "struct") buffer.StructParameters =
+            [new("Props", 0, 2, 16, [new("Tint", ShaderParamType.Float, 0, 4)], [])];
+        if (kind == "matrix3") buffer.MatrixParameters = [new("Views3", ShaderParamType.Float, 0, 4, 4, 3)];
+        var structurer = new ConstantBufferStructurer();
+        var result = structurer.Rewrite(ShiftedVertex(stride, 0).ToBytes(), symbols);
+        Assert.False(structurer.LastRewriteApplied);
+        Assert.Equal(26u, Assert.Single(SpirvModule.Parse(result).Instructions, i => i.OpCode == OpAccessChain)[5]);
+    }
+
+    [Theory]
+    [InlineData(1, 1, 0)]
+    [InlineData(2, 3, 0)]
+    [InlineData(4, 0, 0)]
+    [InlineData(2, 0, 1)] // Only odd registers can be reached, so c0 is harmless.
+    public void ModularElementTruncatesAfterMultiplicationAndAddition(uint multiplier, uint addend, int start)
+    {
+        var symbols = Vectors("Lights", 65536,
+            new VectorParameter("Data", ShaderParamType.Float, 16 * start, 4096 - start, 4));
+        var input = ShiftedVertex(16 * multiplier, 16 * ((uint)start + addend));
+        var result = new ConstantBufferStructurer().Rewrite(input.ToBytes(), symbols);
+        var module = SpirvModule.Parse(result);
+        var defs = ResultIdTable.Build(module);
+        var constants = ConstantValueMap.Build(module);
+        var read = Assert.Single(module.Instructions, i => i.OpCode == OpAccessChain);
+        var mask = defs.DefinitionOf(read[5])!;
+        Assert.Equal(OpBitwiseAnd, mask.OpCode);
+        Assert.Equal(0x0fffffffu, constants.IdToValue[mask[4]]);
+        uint value = mask[3];
+        if (addend != 0)
+        {
+            var sum = defs.DefinitionOf(value)!;
+            Assert.Equal(OpIAdd, sum.OpCode);
+            Assert.Equal(addend, constants.IdToValue[sum[4]]);
+            value = sum[3];
+        }
+        if (multiplier != 1)
+        {
+            var product = defs.DefinitionOf(value)!;
+            Assert.Equal(OpIMul, product.OpCode);
+            Assert.Equal(multiplier, constants.IdToValue[product[4]]);
+            value = product[3];
+        }
+        Assert.Equal(22u, value);
+        ValidateIfAvailable(result, "spv1.0");
+    }
+
+    [Theory]
+    [InlineData(1, 1, false)]
+    [InlineData(2, 0, false)]
+    [InlineData(4, 1, false)]
+    [InlineData(2, 1, true)] // The byte address can wrap into the header at c0.
+    public void UnboundedModularStepCannotCrossMemberOrShortenBacking(uint multiplier, uint addend, bool header)
+    {
+        var symbols = header
+            ? Vectors("Lights", 65536, new("Header", ShaderParamType.Float, 0, 4),
+                new("Data", ShaderParamType.Float, 16, 4095, 4))
+            : Vectors("Lights", 128, new("Colors", ShaderParamType.Float, 0, 4, 4),
+                new("Positions", ShaderParamType.Float, 64, 4, 4));
+        var input = ShiftedVertex(16 * multiplier, 16 * ((header ? 1u : 0u) + addend));
+        var structurer = new ConstantBufferStructurer();
+        var result = structurer.Rewrite(input.ToBytes(), symbols);
+        Assert.False(structurer.LastRewriteApplied);
+        Assert.DoesNotContain("using serialized size", structurer.LastRewriteSummary);
+        Assert.Equal(26u, Assert.Single(SpirvModule.Parse(result).Instructions, i => i.OpCode == OpAccessChain)[5]);
+    }
+
     [Theory]
     [InlineData(0x70000000u, 0u, false, false)] // x = 4 wraps the product to zero
     [InlineData(0x30000000u, 0x40000000u, false, false)] // x = 3 wraps on addition
